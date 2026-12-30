@@ -12,7 +12,7 @@
 | `schemas/health.json` | `GET /api/health` |
 | `schemas/settings.json` | `GET /api/console/settings` |
 | `schemas/capabilities.json` | 可选 `capabilities` 对象 |
-| `schemas/stdin-protocol.json` | stdin `id\tjson` 帧、management 请求与 catalog 计算请求 |
+| `schemas/stdin-protocol.json` | stdin `id\tjson` 帧、management 请求、catalog 计算请求，以及 `!` 前缀的 publication 回调帧 |
 | `sdk-operations.json` | 全部 `@SdkOperation`、Python/CLI/MCP 消费者闭包、第一期必做清单、后置消费者 |
 | `data-root.json` | 数据根目录、`root-id.json`、`service.lock` / `startup.lock`、SQLite 路径 |
 | `errors.json` | 后置能力的 `capability_unavailable` 约定 |
@@ -38,6 +38,8 @@
 ## stdin
 
 无 HTTP 的内核进程从 stdin 读取一行一帧：`<id>\t<json>\n`。正数 id 走 `@SdkOperation` management 调用（`kind=management`）；负数 id 走目录日历计算。成功回复 `{"result": ...}`，失败回复 `{"error": "..."}`。
+
+Publication 编码回调使用 `!<n>\t{"operation":"publication.codec","args":...}\n`。Python 以同一 `!<n>` 回复 `{"status": <int>, "value": ...}`。
 
 ## 校验
 

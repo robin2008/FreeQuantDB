@@ -265,12 +265,21 @@ export function createUpgradeDialog({ onStateChange, request, toast }) {
     }, 1500);
   }
 
+  function close() {
+    stopPolling();
+    if (dialog.open) dialog.close();
+  }
+
   async function open() {
     if (!capabilityEnabled(workbench, "upgrade")) return;
     if (!dialog.open) dialog.showModal();
     renderMarkup(body, '<p class="panel-note">正在读取版本信息…</p>');
     try {
       const data = await request("/api/console/upgrade");
+      if (!capabilityEnabled(workbench, "upgrade")) {
+        close();
+        return;
+      }
       onStateChange?.(data);
       renderDialog(data);
       if (isUpgradeActive(data.progress?.state)) {
@@ -278,6 +287,10 @@ export function createUpgradeDialog({ onStateChange, request, toast }) {
         startPolling(data.progress?.target_version);
       }
     } catch (err) {
+      if (!capabilityEnabled(workbench, "upgrade")) {
+        close();
+        return;
+      }
       renderMarkup(body, `<div class="callout error-callout">${esc(err.message || "无法读取版本信息")}</div>`);
     }
   }
@@ -293,6 +306,7 @@ export function createUpgradeDialog({ onStateChange, request, toast }) {
 
   return {
     open,
+    close,
     isUpgrading: () => upgrading || isUpgradeActive(current?.progress?.state),
   };
 }

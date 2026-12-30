@@ -105,6 +105,7 @@ function applyUpgradeChrome() {
     upgradeTrigger.onclick = enabled ? () => upgradeDialog.open() : null;
     if (!enabled) upgradeTrigger.hidden = true;
   }
+  if (!enabled) upgradeDialog.close();
 }
 
 applyUpgradeChrome();

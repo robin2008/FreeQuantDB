@@ -303,7 +303,17 @@
           "401": {
             "description": "Unauthenticated"
           }
-        }
+        },
+        "parameters": [
+          {
+            "name": "session_id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ]
       }
     },
     "/api/action/{name}": {
@@ -425,6 +435,19 @@
         "responses": {
           "200": {
             "description": "Plan"
+          },
+          "422": {
+            "description": "Expected a JSON object"
+          }
+        },
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object"
+              }
+            }
           }
         }
       }
@@ -434,6 +457,19 @@
         "responses": {
           "200": {
             "description": "Query page or CSV export"
+          },
+          "422": {
+            "description": "Expected a JSON object"
+          }
+        },
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object"
+              }
+            }
           }
         }
       }
@@ -448,7 +484,8 @@
       "cookie": {
         "type": "apiKey",
         "in": "cookie",
-        "name": "fqdb_port"
+        "name": "fqdb_8787",
+        "description": "Cookie name is fqdb_<port>, using the documented server default port 8787. Other deployments substitute their effective port, for example fqdb_18787."
       }
     },
     "headers": {
@@ -463,8 +500,6 @@
     },
     "schemas": {
       "Capabilities": {
-        "$schema": "https://json-schema.org/draft/2020-12/schema",
-        "$id": "https://freequantdb.local/contracts/schemas/capabilities.json",
         "title": "Optional backend capabilities",
         "type": "object",
         "additionalProperties": {
@@ -492,8 +527,6 @@
         }
       },
       "Health": {
-        "$schema": "https://json-schema.org/draft/2020-12/schema",
-        "$id": "https://freequantdb.local/contracts/schemas/health.json",
         "title": "GET /api/health",
         "type": "object",
         "required": [
@@ -518,20 +551,20 @@
           },
           "protocol_version": {
             "type": "integer",
-            "const": 2
+            "enum": [
+              2
+            ]
           },
           "version": {
             "type": "string"
           },
           "capabilities": {
-            "$ref": "capabilities.json"
+            "$ref": "#/components/schemas/Capabilities"
           }
         },
         "additionalProperties": true
       },
       "Settings": {
-        "$schema": "https://json-schema.org/draft/2020-12/schema",
-        "$id": "https://freequantdb.local/contracts/schemas/settings.json",
         "title": "GET /api/console/settings",
         "type": "object",
         "required": [
@@ -564,7 +597,7 @@
             "type": "object"
           },
           "capabilities": {
-            "$ref": "capabilities.json"
+            "$ref": "#/components/schemas/Capabilities"
           }
         },
         "additionalProperties": true
@@ -577,7 +610,9 @@
         ],
         "properties": {
           "error": {
-            "const": "capability_unavailable"
+            "enum": [
+              "capability_unavailable"
+            ]
           },
           "capability": {
             "type": "string"

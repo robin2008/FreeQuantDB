@@ -2,79 +2,85 @@
   "$schema": "https://json-schema.org/draft/2020-12/schema",
   "$id": "https://freequantdb.local/contracts/schemas/stdin-protocol.json",
   "title": "Headless stdin/stdout frame protocol",
-  "description": "Each request is one UTF-8 line: <id>\\t<json>\\n. Positive ids are management calls. Negative ids are catalog calendar computations. The reply is <id>\\t<json>\\n with either result or error.",
-  "type": "object",
-  "properties": {
-    "request_line": {
-      "type": "string",
-      "pattern": "^-?[0-9]+\\t\\{.*\\}$"
-    },
+  "description": "Each request is one UTF-8 line: <id>\\t<json>\\n. Positive ids are management calls. Negative ids are catalog calendar computations. Lines starting with ! are publication codec callbacks. Replies reuse the same id.",
+  "$defs": {
     "management_request": {
       "type": "object",
-      "required": [
-        "kind",
-        "operation",
-        "args"
-      ],
+      "required": ["kind", "operation", "args"],
       "properties": {
-        "kind": {
-          "const": "management"
-        },
-        "operation": {
-          "type": "string"
-        },
-        "args": {
-          "type": "object"
-        }
-      }
+        "kind": {"const": "management"},
+        "operation": {"type": "string", "minLength": 1},
+        "args": {"type": "object"}
+      },
+      "additionalProperties": false
     },
     "catalog_request": {
       "type": "object",
-      "required": [
-        "generation",
-        "today"
-      ],
+      "required": ["generation", "today"],
       "properties": {
-        "operation": {
-          "enum": [
-            "timeline",
-            "browse",
-            "scope",
-            "stats"
-          ]
-        },
-        "generation": {
-          "type": "string"
-        },
-        "dataDir": {
-          "type": "string"
-        },
-        "today": {
-          "type": "string"
-        }
+        "operation": {"enum": ["timeline", "browse", "scope", "stats"]},
+        "generation": {"type": "string"},
+        "dataDir": {"type": "string"},
+        "today": {"type": "string"}
       }
     },
     "success_response": {
       "type": "object",
-      "required": [
-        "result"
-      ],
-      "properties": {
-        "result": {}
-      },
+      "required": ["result"],
+      "properties": {"result": {}},
       "additionalProperties": false
     },
     "error_response": {
       "type": "object",
-      "required": [
-        "error"
-      ],
+      "required": ["error"],
+      "properties": {"error": {"type": "string"}},
+      "additionalProperties": false
+    },
+    "callback_request": {
+      "type": "object",
+      "required": ["operation", "args"],
       "properties": {
-        "error": {
-          "type": "string"
-        }
+        "operation": {"const": "publication.codec"},
+        "args": {"type": "object"}
+      },
+      "additionalProperties": false
+    },
+    "callback_response": {
+      "type": "object",
+      "required": ["status", "value"],
+      "properties": {
+        "status": {"type": "integer"},
+        "value": {}
+      },
+      "additionalProperties": false
+    },
+    "request_payload": {
+      "oneOf": [
+        {"$ref": "#/$defs/management_request"},
+        {"$ref": "#/$defs/catalog_request"},
+        {"$ref": "#/$defs/callback_request"}
+      ]
+    },
+    "response_payload": {
+      "oneOf": [
+        {"$ref": "#/$defs/success_response"},
+        {"$ref": "#/$defs/error_response"},
+        {"$ref": "#/$defs/callback_response"}
+      ]
+    },
+    "frame": {
+      "type": "object",
+      "required": ["id", "payload"],
+      "properties": {
+        "id": {"type": "string", "pattern": "^(![0-9]+|-?[0-9]+)$"},
+        "payload": {}
       },
       "additionalProperties": false
     }
-  }
+  },
+  "oneOf": [
+    {"$ref": "#/$defs/request_payload"},
+    {"$ref": "#/$defs/response_payload"},
+    {"$ref": "#/$defs/frame"}
+  ]
 }

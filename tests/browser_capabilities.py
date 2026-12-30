@@ -3,9 +3,19 @@
 import json
 import os
 from pathlib import Path
+import re
+import sys
 
-# Tests rewrite HOME, so keep Playwright on the real browser cache.
-os.environ.setdefault("PLAYWRIGHT_BROWSERS_PATH", str(Path("/home/ubuntu/.cache/ms-playwright")))
+# Collection happens before fixtures rewrite HOME. Capture the platform cache then,
+# and keep any explicit PLAYWRIGHT_BROWSERS_PATH override.
+if not os.environ.get("PLAYWRIGHT_BROWSERS_PATH"):
+    if sys.platform == "darwin":
+        cache = Path.home() / "Library/Caches/ms-playwright"
+    elif sys.platform == "win32":
+        cache = Path.home() / "AppData/Local/ms-playwright"
+    else:
+        cache = Path.home() / ".cache/ms-playwright"
+    os.environ["PLAYWRIGHT_BROWSERS_PATH"] = str(cache)
 
 from playwright.sync_api import expect, sync_playwright
 
@@ -48,6 +58,7 @@ def test_false_capabilities_hide_entries_and_skip_deferred_actions(data_root):
             page.route("**/api/console/settings", lambda route: _inject(route, FALSE_CAPABILITIES))
             page.goto(url)
             expect(page.locator("#connection")).to_be_visible()
+            expect(page.locator("#connection")).not_to_have_attribute("title", re.compile("查看版本与更新"))
             page.locator("#connection").click()
             expect(page.locator("#upgrade-dialog")).to_be_hidden()
 
@@ -71,6 +82,39 @@ def test_false_capabilities_hide_entries_and_skip_deferred_actions(data_root):
     assert "/api/console/upgrade" not in joined
 
 
+def test_upgrade_false_closes_a_dialog_opened_before_capabilities_arrive(data_root):
+    client = Client(loopback_config(data_root).root)
+    url = client.start_gateway()
+    pending = []
+    called = []
+    try:
+        with sync_playwright() as pw:
+            browser = pw.chromium.launch(executable_path=os.getenv("FQDB_BROWSER_EXE") or None)
+            page = browser.new_page()
+            page.on("request", lambda request: called.append(request.url))
+
+            def delay_health(route):
+                pending.append(route)
+
+            page.route("**/api/health", delay_health)
+            page.goto(url)
+            expect(page.locator("#connection")).to_be_visible()
+            page.locator("#connection").click()
+            expect(page.locator("#upgrade-dialog")).to_be_visible()
+            assert pending, "health request should still be pending"
+            _inject(pending.pop(), FALSE_CAPABILITIES)
+            expect(page.locator("#upgrade-dialog")).to_be_hidden()
+            expect(page.locator("#connection")).not_to_have_attribute("title", re.compile("查看版本与更新"))
+            before = sum(1 for item in called if "/api/console/upgrade" in item)
+            page.locator("#connection").click()
+            expect(page.locator("#upgrade-dialog")).to_be_hidden()
+            after = sum(1 for item in called if "/api/console/upgrade" in item)
+            assert after == before
+            browser.close()
+    finally:
+        client.call("shutdown")
+
+
 def test_missing_capabilities_keep_easytier_tab(data_root):
     client = Client(loopback_config(data_root).root)
     url = client.start_gateway()
@@ -87,7 +131,12 @@ def test_missing_capabilities_keep_easytier_tab(data_root):
                 route.fulfill(status=response.status, headers=headers, body=json.dumps(payload), content_type="application/json")
 
             page.route("**/api/console/settings", strip)
+            page.route("**/api/health", strip)
             page.goto(url)
+            expect(page.locator("#connection")).to_have_attribute("title", re.compile("查看版本与更新"))
+            page.locator("#connection").click()
+            expect(page.locator("#upgrade-dialog")).to_be_visible()
+            page.locator("#close-upgrade").click()
             page.goto(url.split("?")[0] + "#/settings")
             expect(page.locator('[data-settings-tab="easytier"]')).to_be_visible()
             browser.close()
