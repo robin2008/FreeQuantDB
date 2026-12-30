@@ -1,0 +1,58 @@
+{
+  "schema_version": 1,
+  "systems": [
+    {
+      "id": "application",
+      "value": "0.2.9",
+      "sources": [
+        "pyproject.toml",
+        "backend/pom.xml",
+        "python/src/fqdb/__init__.py",
+        "install.sh"
+      ]
+    },
+    {
+      "id": "catalog_schema",
+      "value": 6,
+      "sources": [
+        "python/src/fqdb/catalog/magnet_manifest.py SCHEMA_VERSION",
+        "catalog/**/index.json schema_version"
+      ]
+    },
+    {
+      "id": "wire_protocol",
+      "value": 2,
+      "http_header": "X-FQDB-Protocol-Version",
+      "sources": [
+        "backend/src/main/java/org/freequantdb/common/BuildMetadata.java PROTOCOL_VERSION",
+        "python/src/fqdb/__init__.py PROTOCOL_VERSION",
+        "backend/src/main/resources/fqdb-build.properties"
+      ]
+    },
+    {
+      "id": "sqlite_user_version",
+      "value": 2,
+      "pragma": "PRAGMA user_version",
+      "path": ".state/state/index.sqlite3",
+      "sources": [
+        "backend/src/main/java/org/freequantdb/infrastructure/sqlite/SqliteAccess.java SCHEMA_VERSION"
+      ]
+    },
+    {
+      "id": "data_root_layout",
+      "value": 3,
+      "mode": "canonical",
+      "path": ".state/layout.json",
+      "sources": [
+        "backend/src/main/java/org/freequantdb/modules/settings/service/RootDirectories.java LAYOUT"
+      ]
+    },
+    {
+      "id": "mcp_stdio",
+      "value": "2024-11-05",
+      "sources": [
+        "python/src/fqdb/ai/mcp.py PROTOCOL_VERSION"
+      ]
+    }
+  ]
+}

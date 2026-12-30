@@ -1,0 +1,29 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://freequantdb.local/contracts/schemas/capabilities.json",
+  "title": "Optional backend capabilities",
+  "type": "object",
+  "additionalProperties": {
+    "type": "boolean"
+  },
+  "properties": {
+    "easytier": {
+      "type": "boolean"
+    },
+    "ssh_worker": {
+      "type": "boolean"
+    },
+    "publication": {
+      "type": "boolean"
+    },
+    "upgrade": {
+      "type": "boolean"
+    },
+    "webtorrent": {
+      "type": "boolean"
+    },
+    "concat": {
+      "type": "boolean"
+    }
+  }
+}

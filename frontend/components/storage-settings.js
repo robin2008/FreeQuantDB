@@ -1,12 +1,14 @@
 import { renderContent, renderMarkup } from "../vue-workbench.js";
 import { $, esc, table } from "../ui.js";
+import { capabilityEnabled } from "../vue-workbench.js";
 
 const pathLabels = {
   data: "行情数据", catalog: "磁力目录", state: "运行状态",
   staging: "临时文件", imports: "导入工作区", logs: "日志",
 };
 
-export function bindStorageSettings(ctx, panel) {
+export function bindStorageSettings(ctx, panel, settings) {
+  const sshWorker = capabilityEnabled(settings, "ssh_worker");
   renderMarkup($(".panel-body", panel), `
     <form id="storage-form" class="form-grid">
       <div class="storage-root full">
@@ -31,7 +33,7 @@ export function bindStorageSettings(ctx, panel) {
       <div class="full" id="layout-result"></div>
     </form>
     <div id="smb-detect-banner" class="callout" role="status" hidden></div>
-    <section class="execution-settings" id="execution-settings" aria-labelledby="execution-heading">
+    <section class="execution-settings" id="execution-settings" aria-labelledby="execution-heading"${sshWorker ? "" : " hidden"}>
       <div class="execution-header">
         <h3 id="execution-heading">数据侧执行（SMB / SSH 加速）</h3>
         <span class="panel-meta" id="execution-location-meta"></span>
@@ -260,6 +262,7 @@ export function bindStorageSettings(ctx, panel) {
     renderMarkup(execResult, markup);
   }
 
+  if (sshWorker) {
   execForm.elements.execution_mode.onchange = syncExecFields;
   execForm.onsubmit = (event) => {
     event.preventDefault();
@@ -317,6 +320,7 @@ export function bindStorageSettings(ctx, panel) {
       }
     });
   };
+  }
 
   async function load() {
     if (ctx.state.storagePending) await ctx.state.storagePending;
@@ -331,7 +335,9 @@ export function bindStorageSettings(ctx, panel) {
       : "选择文件夹或输入网关主机上的绝对路径。";
     const mount = info.mount || {};
     const exec = info.execution || {};
-    if (mount.smb && exec.execution_mode !== "ssh") {
+    if (!sshWorker) {
+      smbBanner.hidden = true;
+    } else if (mount.smb && exec.execution_mode !== "ssh") {
       smbBanner.hidden = false;
       smbBanner.textContent = `检测到当前数据目录位于 SMB/CIFS 网络挂载（${mount.filesystem} @ ${mount.location}）。建议在下方配置 SSH 数据侧执行，以显著加速目录扫描、校验与磁力生成（系统不会自动连接远程主机）。`;
     } else if (mount.network && exec.execution_mode !== "ssh") {
@@ -341,6 +347,14 @@ export function bindStorageSettings(ctx, panel) {
       smbBanner.hidden = true;
     }
     const el = execForm.elements;
+    if (!sshWorker) {
+      renderMarkup($("#layout-result", panel), table([
+        { title: "用途", render: (r) => esc(pathLabels[r.name] || r.name) },
+        { title: "目录", render: (r) => `<code>${esc(r.path)}</code>` },
+        { title: "状态", render: (r) => r.exists ? "已创建" : "尚未创建" },
+      ], Object.entries(info.paths).map(([name, path]) => ({ name, ...path }))));
+      return;
+    }
     el.execution_mode.value = exec.execution_mode === "ssh" ? "ssh" : "local";
     el.ssh_host.value = exec.ssh_host || "";
     el.ssh_port.value = exec.ssh_port || 22;

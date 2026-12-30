@@ -1,4 +1,4 @@
-import { renderMarkup } from "../vue-workbench.js";
+import { renderMarkup, workbench, capabilityEnabled, rememberCapabilities } from "../vue-workbench.js";
 import {
   $,
   $$,
@@ -21,13 +21,15 @@ const tabs = [
 
 export async function settings(ctx) {
   const requested = ctx.routeParams.get("tab") || ctx.state.settingsTab;
-  const selected = tabs.some(([key]) => key === requested) ? requested : "transfer";
-  ctx.state.settingsTab = selected;
-  const r = selected === "sources" ? null : await ctx.api("settings");
+  const r = await ctx.api("settings");
   if (!ctx.live()) return;
+  rememberCapabilities(workbench, r);
+  const visibleTabs = tabs.filter(([key]) => key !== "easytier" || capabilityEnabled(r, "easytier"));
+  const selected = visibleTabs.some(([key]) => key === requested) ? requested : "transfer";
+  ctx.state.settingsTab = selected;
   const cfg = r?.settings;
   renderMarkup($("#view"), `
-    <nav class="detail-tabs tabs" id="settings-tabs" aria-label="设置分类">${tabs
+    <nav class="detail-tabs tabs" id="settings-tabs" aria-label="设置分类">${visibleTabs
       .map(
         ([k, t]) =>
           `<button type="button" data-settings-tab="${k}" class="tab${k === selected ? " active" : ""}" aria-selected="${k === selected}">${t}</button>`,
@@ -187,7 +189,7 @@ export async function settings(ctx) {
     schedule.onclick = () => subscription.open(null, schedule);
     ctx.run(() => mountCatalogSource(ctx, $(".catalog-source"), updateSchedule));
   } else if (selected === "storage") {
-    await bindStorageSettings(ctx, $('[data-settings-section="storage"]'))();
+    await bindStorageSettings(ctx, $('[data-settings-section="storage"]'), r)();
   } else if (selected === "easytier") {
     const panel = $('[data-settings-section="easytier"]');
     if (r.easytier_can_manage_seed === true) {

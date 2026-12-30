@@ -1,0 +1,40 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://freequantdb.local/contracts/schemas/settings.json",
+  "title": "GET /api/console/settings",
+  "type": "object",
+  "required": [
+    "easytier_can_manage",
+    "local_data_can_delete",
+    "easytier_can_join_public",
+    "easytier_can_host",
+    "easytier_can_isolate"
+  ],
+  "properties": {
+    "easytier_can_manage": {
+      "type": "boolean"
+    },
+    "local_data_can_delete": {
+      "type": "boolean"
+    },
+    "easytier_can_join_public": {
+      "type": "boolean"
+    },
+    "easytier_can_host": {
+      "type": "boolean"
+    },
+    "easytier_can_isolate": {
+      "type": "boolean"
+    },
+    "easytier_can_manage_seed": {
+      "type": "boolean"
+    },
+    "settings": {
+      "type": "object"
+    },
+    "capabilities": {
+      "$ref": "capabilities.json"
+    }
+  },
+  "additionalProperties": true
+}

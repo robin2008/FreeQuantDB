@@ -1,5 +1,5 @@
 import { $, esc } from "../ui.js";
-import { renderMarkup } from "../vue-workbench.js";
+import { renderMarkup, workbench, capabilityEnabled } from "../vue-workbench.js";
 
 const MODE_LABELS = {
   pip: "Python (pip)",
@@ -266,6 +266,7 @@ export function createUpgradeDialog({ onStateChange, request, toast }) {
   }
 
   async function open() {
+    if (!capabilityEnabled(workbench, "upgrade")) return;
     if (!dialog.open) dialog.showModal();
     renderMarkup(body, '<p class="panel-note">正在读取版本信息…</p>');
     try {

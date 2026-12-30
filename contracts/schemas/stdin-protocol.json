@@ -1,0 +1,80 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://freequantdb.local/contracts/schemas/stdin-protocol.json",
+  "title": "Headless stdin/stdout frame protocol",
+  "description": "Each request is one UTF-8 line: <id>\\t<json>\\n. Positive ids are management calls. Negative ids are catalog calendar computations. The reply is <id>\\t<json>\\n with either result or error.",
+  "type": "object",
+  "properties": {
+    "request_line": {
+      "type": "string",
+      "pattern": "^-?[0-9]+\\t\\{.*\\}$"
+    },
+    "management_request": {
+      "type": "object",
+      "required": [
+        "kind",
+        "operation",
+        "args"
+      ],
+      "properties": {
+        "kind": {
+          "const": "management"
+        },
+        "operation": {
+          "type": "string"
+        },
+        "args": {
+          "type": "object"
+        }
+      }
+    },
+    "catalog_request": {
+      "type": "object",
+      "required": [
+        "generation",
+        "today"
+      ],
+      "properties": {
+        "operation": {
+          "enum": [
+            "timeline",
+            "browse",
+            "scope",
+            "stats"
+          ]
+        },
+        "generation": {
+          "type": "string"
+        },
+        "dataDir": {
+          "type": "string"
+        },
+        "today": {
+          "type": "string"
+        }
+      }
+    },
+    "success_response": {
+      "type": "object",
+      "required": [
+        "result"
+      ],
+      "properties": {
+        "result": {}
+      },
+      "additionalProperties": false
+    },
+    "error_response": {
+      "type": "object",
+      "required": [
+        "error"
+      ],
+      "properties": {
+        "error": {
+          "type": "string"
+        }
+      },
+      "additionalProperties": false
+    }
+  }
+}

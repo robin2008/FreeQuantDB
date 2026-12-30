@@ -1,0 +1,38 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://freequantdb.local/contracts/schemas/health.json",
+  "title": "GET /api/health",
+  "type": "object",
+  "required": [
+    "data_dir",
+    "status",
+    "pid",
+    "container",
+    "protocol_version"
+  ],
+  "properties": {
+    "data_dir": {
+      "type": "string"
+    },
+    "status": {
+      "type": "string"
+    },
+    "pid": {
+      "type": "integer"
+    },
+    "container": {
+      "type": "boolean"
+    },
+    "protocol_version": {
+      "type": "integer",
+      "const": 2
+    },
+    "version": {
+      "type": "string"
+    },
+    "capabilities": {
+      "$ref": "capabilities.json"
+    }
+  },
+  "additionalProperties": true
+}
