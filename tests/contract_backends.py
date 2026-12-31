@@ -6,13 +6,13 @@ import os
 
 import httpx
 
-from fqdb.backend.spring import manage
+from fqdb.backend.spring import manage, selected_backend
 from fqdb.config import Config
 from workbench_http import Resident
 
 
-IMPLEMENTED = ("java-http", "java-stdin")
-RESERVED = ("rust-http", "rust-stdin")
+IMPLEMENTED = ("java-http", "java-stdin", "rust-http")
+RESERVED = ("rust-stdin",)
 
 
 def selected_backends():
@@ -71,9 +71,25 @@ class JavaStdinBackend:
         return
 
 
+def _select_runtime(name):
+    from fqdb.backend import spring
+
+    desired = "rust" if name == "rust-http" else "java"
+    current = selected_backend()
+    if current != desired:
+        spring.core.close()
+        spring.core.after_fork()
+    os.environ["FQDB_BACKEND"] = desired
+
+
 def open_backend(name, root):
+    _select_runtime(name)
     if name == "java-http":
         return JavaHttpBackend(root)
+    if name == "rust-http":
+        backend = JavaHttpBackend(root)
+        backend.name = "rust-http"
+        return backend
     if name == "java-stdin":
         return JavaStdinBackend(root)
     raise NotImplementedError(f"{name} is reserved for a later backend")

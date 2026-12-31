@@ -3,21 +3,15 @@ import subprocess
 import sys
 import time
 
-import pytest
-
 from fqdb.service.client import Client
-from fqdb.backend.spring import _command
+from fqdb.backend.spring import _command, selected_backend
 from gateway_helpers import wait_for
 from test_contracts import setup_store
 
-pytestmark = pytest.mark.skipif(
-    os.environ.get("FQDB_BACKEND", "java").strip().lower() == "rust",
-    reason="Resident HTTP service ownership stays on the Java default; M1 covers the Rust root lock separately.",
-)
-
 
 def test_second_service_rejected_and_provider_restores_explicit_upload_preference(data_root):
-    setup_store(data_root)
+    if selected_backend() != "rust":
+        setup_store(data_root)
     c = Client(data_root)
     c.config.update(auto_seed=False)
     ep, session = c.open_gateway()
@@ -52,7 +46,6 @@ def test_second_service_rejected_and_provider_restores_explicit_upload_preferenc
 
 def test_registration_is_private_and_shutdown_preserves_replacement(data_root):
     import json
-    import os
     from filelock import FileLock
 
     client = Client(data_root)

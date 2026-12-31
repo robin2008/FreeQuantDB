@@ -16,6 +16,28 @@ from test_contracts import setup_store
 
 
 def test_authenticated_workbench_task_controls_and_integrity(data_root):
+    from fqdb.backend.spring import selected_backend
+
+    if selected_backend() == "rust":
+        receiver = Client(loopback_config(data_root / "consumer"))
+        try:
+            endpoint = receiver.ensure()
+            with httpx.Client(base_url=endpoint["url"], trust_env=False, timeout=15) as browser:
+                assert browser.get("/api/status").status_code == 401
+                assert browser.get(receiver.start_gateway(), follow_redirects=True).status_code == 200
+                assert browser.get("/api/status").status_code == 200
+                assert browser.post("/api/action/shutdown", json={}, headers={"Origin": "https://example.org"}).status_code == 403
+                for page in ("dataset", "browse", "instruments", "settings", "runtime"):
+                    result = browser.get("/api/console/" + page)
+                    assert result.status_code == 200, result.text
+                for action in ("easytier_client_profiles", "easytier_public_status", "easytier_network_list"):
+                    response = browser.post("/api/action/" + action, json={})
+                    assert response.status_code == 501, (action, response.text)
+                    assert response.json() == {"error": "capability_unavailable", "capability": "easytier"}
+        finally:
+            if receiver.endpoint():
+                receiver.call("shutdown")
+        return
     source = data_root / "provider"
     setup_store(source)
     catalog = mirror(source)

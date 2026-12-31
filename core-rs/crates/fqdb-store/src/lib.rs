@@ -13,6 +13,7 @@ mod worker;
 pub use error::StoreError;
 pub use lock::RootFileLock;
 pub use root::handle as handle_management;
+pub use settings::{read_at as read_settings, write_at as write_settings};
 pub use sqlite::{initialize as initialize_sqlite, SCHEMA_VERSION};
 pub use worker::WorkerRoot;
 

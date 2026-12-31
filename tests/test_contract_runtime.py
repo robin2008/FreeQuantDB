@@ -25,8 +25,8 @@ def pytest_generate_tests(metafunc):
 
 @pytest.fixture
 def backend(backend_name, data_root):
-    if backend_name.startswith("rust-"):
-        pytest.skip(f"{backend_name} is reserved until a Rust backend exists")
+    if backend_name == "rust-stdin":
+        pytest.skip("rust-stdin remains reserved until later milestones cover stdin contracts")
     adapter = open_backend(backend_name, data_root)
     try:
         yield adapter
@@ -94,7 +94,19 @@ def _run_http(backend):
     _require(HEALTH_SCHEMA, body, schema_dir)
     assert body["protocol_version"] == 2
     capabilities = body["capabilities"]
-    assert {name: capabilities[name] for name in CAPABILITY_NAMES} == {name: True for name in CAPABILITY_NAMES}
+    expected = (
+        {
+            "easytier": False,
+            "ssh_worker": False,
+            "publication": False,
+            "upgrade": False,
+            "webtorrent": True,
+            "concat": True,
+        }
+        if backend.name == "rust-http"
+        else {name: True for name in CAPABILITY_NAMES}
+    )
+    assert {name: capabilities[name] for name in CAPABILITY_NAMES} == expected
 
     settings = backend.settings()
     assert settings.status_code == 200
