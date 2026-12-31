@@ -10,6 +10,7 @@ mod settings;
 mod sqlite;
 mod worker;
 
+pub use atomic::write_atomic;
 pub use error::StoreError;
 pub use lock::RootFileLock;
 pub use root::handle as handle_management;

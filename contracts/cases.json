@@ -41,6 +41,16 @@
       "id": "stdin.unknown.operation",
       "transport": "stdin",
       "summary": "Unknown management operation returns an error object"
+    },
+    {
+      "id": "stdin.catalog.manifest.scope",
+      "transport": "stdin",
+      "summary": "manifest.scope returns the canonical dataset scope"
+    },
+    {
+      "id": "stdin.catalog.parse_magnet",
+      "transport": "stdin",
+      "summary": "torrent.parse_magnet returns one v1 info-hash"
     }
   ]
 }

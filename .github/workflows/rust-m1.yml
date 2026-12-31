@@ -52,5 +52,5 @@ jobs:
           FQDB_PRIVATE_MIRRORS: 127.0.0.1,::1
         run: |
           python -m pip install -e '.[dev]'
-          python -m pytest -q tests/test_root_selection.py tests/test_rust_m1.py tests/test_generic_scope_architecture.py::test_legacy_sqlite_rebuilds_cleanly_while_preserving_raw_data_adoption_and_seeding tests/test_service_ownership.py tests/test_resident_workbench.py::test_authenticated_workbench_task_controls_and_integrity
-          FQDB_BACKEND=rust FQDB_CONTRACT_BACKENDS=rust-http python -m pytest -q tests/test_contract_runtime.py
+          python -m pytest -q tests/test_root_selection.py tests/test_rust_m1.py tests/test_generic_scope_architecture.py::test_legacy_sqlite_rebuilds_cleanly_while_preserving_raw_data_adoption_and_seeding tests/test_service_ownership.py tests/test_resident_workbench.py::test_authenticated_workbench_task_controls_and_integrity tests/test_magnet_catalog.py tests/test_java_catalog_magnets.py tests/test_rust_catalog_adoption.py
+          FQDB_BACKEND=rust FQDB_CONTRACT_BACKENDS=rust-http,rust-stdin python -m pytest -q tests/test_contract_runtime.py

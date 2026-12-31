@@ -1,0 +1,135 @@
+use std::collections::BTreeMap;
+use std::fs;
+use std::path::Path;
+
+use base64::Engine;
+use fqdb_store::{write_atomic, RootFileLock};
+use serde_json::{json, Map, Value};
+
+use crate::error::{fail, Result};
+use crate::json::decode_object;
+use crate::paths::checked;
+
+pub struct CatalogLock {
+    _lock: RootFileLock,
+}
+
+pub fn lock(root: &Path) -> Result<CatalogLock> {
+    let path = checked(root, ".state/catalog/lock")?;
+    if let Some(parent) = path.parent() {
+        fs::create_dir_all(parent)?;
+    }
+    let held = RootFileLock::acquire(&path)?;
+    recover(root)?;
+    Ok(CatalogLock { _lock: held })
+}
+
+pub fn recover(root: &Path) -> Result<()> {
+    let journal = checked(root, ".state/catalog/transaction.json")?;
+    if !journal.exists() {
+        return Ok(());
+    }
+    let body = decode_object(&fs::read(&journal)?)?;
+    if let Some(Value::Object(files)) = body.get("files") {
+        for (name, value) in files {
+            let target = checked(root, &format!("catalog/{name}"))?;
+            if value.is_null() {
+                let _ = fs::remove_file(&target);
+            } else if let Some(text) = value.as_str() {
+                let bytes = base64::engine::general_purpose::STANDARD
+                    .decode(text)
+                    .map_err(|error| crate::error::CatalogError::new(error.to_string()))?;
+                if let Some(parent) = target.parent() {
+                    fs::create_dir_all(parent)?;
+                }
+                write_atomic(&target, &bytes, false)?;
+            }
+        }
+    }
+    if body.get("restore_sync").and_then(Value::as_bool) == Some(true) {
+        let sync = checked(root, ".state/catalog/sync.json")?;
+        match body.get("sync") {
+            Some(Value::String(text)) => {
+                let bytes = base64::engine::general_purpose::STANDARD
+                    .decode(text)
+                    .map_err(|error| crate::error::CatalogError::new(error.to_string()))?;
+                write_atomic(&sync, &bytes, false)?;
+            }
+            _ => {
+                let _ = fs::remove_file(sync);
+            }
+        }
+    }
+    fs::remove_file(journal)?;
+    Ok(())
+}
+
+pub fn apply(
+    root: &Path,
+    contents: &BTreeMap<String, Option<Vec<u8>>>,
+    records: Option<&Map<String, Value>>,
+) -> Result<()> {
+    if contents.is_empty() && records.is_none() {
+        return Ok(());
+    }
+    let state = checked(root, ".state/catalog")?;
+    fs::create_dir_all(&state)?;
+    let journal_path = state.join("transaction.json");
+    if journal_path.exists() {
+        return fail("Catalog journal requires recovery");
+    }
+    let mut files = Map::new();
+    for name in contents.keys() {
+        let target = checked(root, &format!("catalog/{name}"))?;
+        if target.exists() {
+            let bytes = fs::read(&target)?;
+            files.insert(
+                name.clone(),
+                json!(base64::engine::general_purpose::STANDARD.encode(bytes)),
+            );
+        } else {
+            files.insert(name.clone(), Value::Null);
+        }
+    }
+    let sync_path = state.join("sync.json");
+    let sync_backup = if records.is_some() && sync_path.exists() {
+        Some(base64::engine::general_purpose::STANDARD.encode(fs::read(&sync_path)?))
+    } else {
+        None
+    };
+    let journal = json!({
+        "files": files,
+        "restore_sync": records.is_some(),
+        "sync": sync_backup,
+    });
+    write_atomic(&journal_path, &serde_json::to_vec(&journal)?, false)?;
+    let commit = (|| {
+        for (name, bytes) in contents {
+            let target = checked(root, &format!("catalog/{name}"))?;
+            match bytes {
+                Some(payload) => {
+                    if let Some(parent) = target.parent() {
+                        fs::create_dir_all(parent)?;
+                    }
+                    write_atomic(&target, payload, false)?;
+                }
+                None => {
+                    let _ = fs::remove_file(target);
+                }
+            }
+        }
+        if let Some(records) = records {
+            write_atomic(
+                &sync_path,
+                &serde_json::to_vec(&json!({"files": records}))?,
+                false,
+            )?;
+        }
+        fs::remove_file(&journal_path)?;
+        Ok(())
+    })();
+    if commit.is_err() {
+        let _ = recover(root);
+    }
+    commit
+}

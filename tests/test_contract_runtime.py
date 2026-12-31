@@ -25,8 +25,6 @@ def pytest_generate_tests(metafunc):
 
 @pytest.fixture
 def backend(backend_name, data_root):
-    if backend_name == "rust-stdin":
-        pytest.skip("rust-stdin remains reserved until later milestones cover stdin contracts")
     adapter = open_backend(backend_name, data_root)
     try:
         yield adapter
@@ -118,8 +116,12 @@ def _run_http(backend):
 
 
 def _run_stdin(backend):
-    states = backend.manage("jobs.wait_states")
-    assert isinstance(states, list) and states
-    assert backend.manage("schema.version", {"version": 2, "frequencies": ["1d"]}) is True
+    if backend.name == "java-stdin":
+        states = backend.manage("jobs.wait_states")
+        assert isinstance(states, list) and states
+        assert backend.manage("schema.version", {"version": 2, "frequencies": ["1d"]}) is True
     with pytest.raises(FQDBError, match="Invalid management operation"):
         backend.manage("contract.missing_operation", {})
+    assert backend.manage("manifest.scope", {"scope": "cn/stock/base/1d"}) == {"scope": "cn/stock/base/1d"}
+    parsed = backend.manage("torrent.parse_magnet", {"uri": "magnet:?xt=urn:btih:" + "ab" * 20})
+    assert parsed["identity"] == "ab" * 20
