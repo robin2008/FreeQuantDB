@@ -97,11 +97,12 @@ def test_upgrade_false_closes_a_dialog_opened_before_capabilities_arrive(data_ro
                 pending.append(route)
 
             page.route("**/api/health", delay_health)
-            page.goto(url)
+            with page.expect_request(lambda request: "/api/health" in request.url):
+                page.goto(url)
             expect(page.locator("#connection")).to_be_visible()
+            assert pending, "health request should be pending before the click"
             page.locator("#connection").click()
             expect(page.locator("#upgrade-dialog")).to_be_visible()
-            assert pending, "health request should still be pending"
             _inject(pending.pop(), FALSE_CAPABILITIES)
             expect(page.locator("#upgrade-dialog")).to_be_hidden()
             expect(page.locator("#connection")).not_to_have_attribute("title", re.compile("查看版本与更新"))

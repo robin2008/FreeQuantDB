@@ -29,7 +29,10 @@ export async function settings(ctx) {
     settingsError = error;
   }
   if (!ctx.live()) return;
-  if (r) rememberCapabilities(workbench, r);
+  if (r) {
+    rememberCapabilities(workbench, r);
+    workbench.syncCapabilities?.();
+  }
   const capabilitySource = r || workbench;
   const visibleTabs = tabs.filter(([key]) => key !== "easytier" || capabilityEnabled(capabilitySource, "easytier"));
   const selected = visibleTabs.some(([key]) => key === requested) ? requested : "transfer";

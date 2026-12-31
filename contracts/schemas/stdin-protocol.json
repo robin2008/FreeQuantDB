@@ -73,7 +73,12 @@
       "required": ["id", "payload"],
       "properties": {
         "id": {"type": "string", "pattern": "^(![0-9]+|-?[0-9]+)$"},
-        "payload": {}
+        "payload": {
+          "type": "object",
+          "properties": {
+            "operation": {"type": "string"}
+          }
+        }
       },
       "additionalProperties": false
     }

@@ -31,6 +31,11 @@ export function createUpgradeDialog({ onStateChange, request, toast }) {
   let pollTimer = null;
   let current = null;
   let upgrading = false;
+  let epoch = 0;
+
+  function alive(token) {
+    return token === epoch && capabilityEnabled(workbench, "upgrade");
+  }
 
   function stopPolling() {
     if (pollTimer) {
@@ -203,6 +208,7 @@ export function createUpgradeDialog({ onStateChange, request, toast }) {
     const startButton = $("#upgrade-start-btn", body);
     if (startButton) {
       startButton.onclick = async () => {
+        const token = epoch;
         startButton.disabled = true;
         startButton.textContent = "正在启动升级…";
         try {
@@ -211,15 +217,18 @@ export function createUpgradeDialog({ onStateChange, request, toast }) {
             const pre = await request("/api/health");
             initialPid = pre?.pid ?? null;
           } catch { /* best-effort PID capture */ }
+          if (!alive(token)) return;
           const result = await request("/api/action/upgrade_start", {
             version: data.latest_version,
             channel: data.channel,
           });
+          if (!alive(token)) return;
           upgrading = Boolean(result.started);
           onStateChange?.(result);
           renderDialog(result);
           if (result.started) startPolling(data.latest_version, initialPid);
         } catch (err) {
+          if (!alive(token)) return;
           toast(err.message || "启动升级失败");
           startButton.disabled = false;
           startButton.textContent = `立即升级到 v${data.latest_version}`;
@@ -231,9 +240,12 @@ export function createUpgradeDialog({ onStateChange, request, toast }) {
   function startPolling(targetVersion, initialPid = null) {
     stopPolling();
     const expected = targetVersion ? targetVersion.replace(/^v/, "") : null;
+    const token = epoch;
     pollTimer = setInterval(async () => {
+      if (!alive(token)) return;
       try {
         const health = await fetch("/api/health", { cache: "no-store" });
+        if (!alive(token)) return;
         if (health.ok) {
           const info = await health.json();
           const actual = info.version ? String(info.version).replace(/^v/, "") : null;
@@ -245,7 +257,9 @@ export function createUpgradeDialog({ onStateChange, request, toast }) {
             return;
           }
         }
+        if (!alive(token)) return;
         const status = await request("/api/console/upgrade");
+        if (!alive(token)) return;
         onStateChange?.(status);
         renderDialog(status);
         const st = status.progress?.state;
@@ -266,6 +280,7 @@ export function createUpgradeDialog({ onStateChange, request, toast }) {
   }
 
   function close() {
+    epoch += 1;
     stopPolling();
     if (dialog.open) dialog.close();
   }
@@ -296,10 +311,7 @@ export function createUpgradeDialog({ onStateChange, request, toast }) {
   }
 
   const closeBtn = $("#close-upgrade");
-  if (closeBtn) closeBtn.onclick = () => {
-    stopPolling();
-    dialog.close();
-  };
+  if (closeBtn) closeBtn.onclick = () => close();
   dialog.addEventListener("close", () => {
     if (!upgrading) stopPolling();
   });

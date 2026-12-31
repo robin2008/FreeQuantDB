@@ -109,6 +109,7 @@ function applyUpgradeChrome() {
 }
 
 applyUpgradeChrome();
+workbench.syncCapabilities = applyUpgradeChrome;
 
 async function refreshCapabilities() {
   try {

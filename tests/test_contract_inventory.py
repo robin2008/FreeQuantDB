@@ -206,6 +206,9 @@ def test_contract_schemas_and_cases_are_present():
     assert openapi["paths"]["/api/console/plan"]["post"]["requestBody"]["required"] is True
     assert openapi["components"]["securitySchemes"]["cookie"]["name"] == "fqdb_8787"
     assert openapi["components"]["schemas"]["Health"]["properties"]["capabilities"]["$ref"] == "#/components/schemas/Capabilities"
+    assert openapi["paths"]["/healthz"]["get"]["security"] == []
+    assert "401" not in openapi["paths"]["/healthz"]["get"]["responses"]
+    assert "401" in openapi["paths"]["/api/health"]["get"]["responses"]
     stdin = _load("schemas/stdin-protocol.json")
     _validate(stdin, {"kind": "management", "operation": "jobs.wait_states", "args": {}}, stdin)
     _validate(stdin, {"generation": "g", "today": "2026-12-30"}, stdin)
@@ -214,7 +217,13 @@ def test_contract_schemas_and_cases_are_present():
     _validate(stdin, {"error": "Invalid management operation"}, stdin)
     _validate(stdin, {"status": 200, "value": {}}, stdin)
     _validate(stdin, {"id": "!1", "payload": {"operation": "publication.codec", "args": {}}}, stdin)
-    for invalid in ({}, {"kind": "management", "operation": 123, "args": []}, {"id": "1"}):
+    for invalid in (
+        {},
+        {"kind": "management", "operation": 123, "args": []},
+        {"id": "1"},
+        {"id": "1", "payload": {"kind": "management", "operation": 123, "args": []}},
+        {"id": "!1", "payload": None},
+    ):
         try:
             _validate(stdin, invalid, stdin)
         except AssertionError:
