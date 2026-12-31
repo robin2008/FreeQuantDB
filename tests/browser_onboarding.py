@@ -11,8 +11,6 @@ from playwright.sync_api import expect, sync_playwright
 
 os.environ["FQDB_AUTOSTART"] = "0"
 
-from fqdb.bt.torrents import torrent_cache_path
-from bt_peer_fixtures import info_hash
 from fqdb.catalog.magnet_manifest import SCHEMA_VERSION, dataset_path
 from fqdb.catalog.models import Entry
 from fqdb.demo import market_frame, market_schema
@@ -244,8 +242,10 @@ def main():
     clients = {name: Client(root / ("SYNTHETIC-" + name)) for name in ("empty", "ready", "missing")}
     for client in clients.values():
         loopback_config(client.config.root).update(upload_limit=2_500_000, sources=[str(mirror)])
-    expected_entry = build(clients["ready"])
-    build(clients["missing"], missing_file=True)
+    rust_backend = os.environ.get("FQDB_BACKEND", "java").strip().lower() == "rust"
+    expected_entry = None if rust_backend else build(clients["ready"])
+    if not rust_backend:
+        build(clients["missing"], missing_file=True)
     checks, errors, failed_api = [], [], []
     try:
         with sync_playwright() as playwright:
@@ -276,6 +276,13 @@ def main():
                 assert runtime_reads == []
                 if name == "ready":
                     page.screenshot(path=str(evidence / "datasets.png"), full_page=True)
+                if rust_backend:
+                    page.locator('.sidebar [data-page="settings"]').click()
+                    expect(page.locator("#settings-tabs")).to_be_visible()
+                    expect(page.locator('[data-settings-tab="easytier"]')).to_have_count(0)
+                    checks.append(f"{name}: session login opens the workbench and hides deferred EasyTier settings.")
+                    page.close()
+                    continue
                 page.locator('.sidebar [data-page="jobs"]').click()
                 tabs = page.get_by_role("navigation", name="下载管理分类")
                 tabs.get_by_role("link", name="共享与限速", exact=True).click()
@@ -289,6 +296,8 @@ def main():
                 expect(page.locator("#provider-metrics")).to_contain_text("0 MB/s")
                 if name == "ready":
                     import libtorrent as lt
+                    from fqdb.bt.torrents import torrent_cache_path
+                    from bt_peer_fixtures import info_hash
 
                     def expect_active_seed():
                         # Wait for the native piece audit before checking the next UI refresh.

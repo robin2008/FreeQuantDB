@@ -1,0 +1,18 @@
+[package]
+name = "fqdb-gateway"
+description = "FreeQuantDB M2 resident HTTP gateway, login leases, and read-only workbench routes"
+edition.workspace = true
+license.workspace = true
+version.workspace = true
+publish.workspace = true
+
+[dependencies]
+base64.workspace = true
+fqdb-store.workspace = true
+getrandom.workspace = true
+serde_json.workspace = true
+sha2.workspace = true
+tiny_http.workspace = true
+
+[dev-dependencies]
+tempfile = "=3.20.0"

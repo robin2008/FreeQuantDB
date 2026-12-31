@@ -1,5 +1,5 @@
 [workspace]
-members = ["crates/fqdb-store", "crates/fqdb-core"]
+members = ["crates/fqdb-store", "crates/fqdb-gateway", "crates/fqdb-core"]
 resolver = "2"
 
 [workspace.package]
@@ -10,6 +10,11 @@ publish = false
 
 [workspace.dependencies]
 fqdb-store = { path = "crates/fqdb-store" }
+fqdb-gateway = { path = "crates/fqdb-gateway" }
+base64 = "0.22"
+getrandom = "0.2"
+sha2 = "0.10"
+tiny_http = "0.12"
 libc = "0.2"
 rusqlite = { version = "0.32", features = ["bundled"] }
 same-file = "1"
