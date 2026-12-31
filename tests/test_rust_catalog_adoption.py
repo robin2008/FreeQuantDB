@@ -6,7 +6,6 @@ import json
 import os
 from pathlib import Path
 import sqlite3
-import subprocess
 
 import pyarrow as pa
 import pyarrow.parquet as pq
@@ -67,21 +66,25 @@ def _write_fixture(root: Path) -> None:
 
 
 def _adopt(backend: str, root: Path) -> None:
-    env = os.environ.copy()
-    env["FQDB_BACKEND"] = backend
-    env["FQDB_AUTOSTART"] = "0"
-    env["PYTHONPATH"] = "tests"
-    subprocess.run(
-        [
-            str(Path(".venvs/FQDB/bin/python")),
-            "-c",
-            "from fqdb.config import Config; from workbench_http import Resident; "
-            f"owner = Resident(Config({str(root)!r})); owner.client.ensure(); owner.close()",
-        ],
-        check=True,
-        env=env,
-        cwd=Path(__file__).resolve().parents[1],
-    )
+    from fqdb.backend import spring
+    from fqdb.config import Config
+    from workbench_http import Resident
+
+    previous = os.environ.get("FQDB_BACKEND")
+    spring.core.close()
+    spring.core.after_fork()
+    os.environ["FQDB_BACKEND"] = backend
+    owner = Resident(Config(root))
+    try:
+        owner.client.ensure()
+    finally:
+        owner.close()
+        spring.core.close()
+        spring.core.after_fork()
+        if previous is None:
+            os.environ.pop("FQDB_BACKEND", None)
+        else:
+            os.environ["FQDB_BACKEND"] = previous
 
 
 def _index(root: Path) -> dict:

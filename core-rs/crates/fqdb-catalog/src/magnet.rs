@@ -16,7 +16,10 @@ pub fn parse_uri(uri: &str) -> Result<(String, String)> {
         .chars()
         .filter(|ch| *ch != '\t' && *ch != '\r' && *ch != '\n')
         .collect();
-    if cleaned.len() < 7 || !cleaned[..7].eq_ignore_ascii_case("magnet:") {
+    let Some(prefix) = cleaned.get(..7) else {
+        return fail("Invalid magnet link");
+    };
+    if !prefix.eq_ignore_ascii_case("magnet:") {
         return fail("Invalid magnet link");
     }
     let mut value = cleaned[7..].to_string();
