@@ -1,21 +1,41 @@
 use std::collections::HashMap;
+use std::convert::Infallible;
 use std::fs;
-use std::io::{Read, Write};
+use std::io::Write;
 use std::path::{Path, PathBuf};
+use std::pin::Pin;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
-use std::thread;
+use std::task::{Context, Poll};
 use std::time::Duration;
 
+use axum::body::{Body, HttpBody};
+use axum::extract::State;
+use axum::http::{header, HeaderMap, HeaderValue, Method, Request, StatusCode};
+use axum::response::sse::{Event, Sse};
+use axum::response::{IntoResponse, Response};
+use axum::routing::any;
+use axum::Router;
 use fqdb_store::{read_settings, write_settings, RootFileLock, WorkerRoot};
+use http_body_util::BodyExt;
+use hyper::server::conn::http1;
+use hyper_util::rt::{TokioIo, TokioTimer};
+use hyper_util::service::TowerToHyperService;
 use serde_json::{json, Map, Value};
-use tiny_http::{Header, Method, Request, Response, StatusCode};
+use tokio::net::{TcpListener, TcpStream};
+use tokio::sync::{watch, Semaphore};
+use tokio_stream::wrappers::ReceiverStream;
+use tokio_stream::Stream;
 
 use crate::leases::GatewayLeases;
 use crate::policy::{authorize, permission_flags, RequestFacts};
 
 const PROTOCOL: &str = "2";
 const BODY_LIMIT: usize = 2 * 1024 * 1024;
+const HEADER_LIMIT: usize = 64 * 1024;
+const CONNECTION_LIMIT: usize = 256;
+const IO_TIMEOUT: Duration = Duration::from_secs(15);
+const SHUTDOWN_DRAIN: Duration = Duration::from_secs(5);
 
 pub struct GatewayConfig {
     pub root: PathBuf,
@@ -34,9 +54,18 @@ struct Shared {
     provider_gate: Mutex<()>,
     published: Mutex<Option<Vec<u8>>>,
     guard: Mutex<WorkerRoot>,
+    shutdown: watch::Sender<bool>,
 }
 
 pub fn run_service(config: GatewayConfig) -> Result<(), String> {
+    let runtime = tokio::runtime::Builder::new_multi_thread()
+        .enable_all()
+        .build()
+        .map_err(|e| e.to_string())?;
+    runtime.block_on(run_service_async(config))
+}
+
+async fn run_service_async(config: GatewayConfig) -> Result<(), String> {
     let root = config.root;
     let _owner = RootFileLock::acquire_timeout(
         &root.join(".state/state/service.lock"),
@@ -55,10 +84,12 @@ pub fn run_service(config: GatewayConfig) -> Result<(), String> {
         .get("auto_seed")
         .and_then(Value::as_bool)
         .unwrap_or(true);
-    let intake = crate::intake::IntakeControl::new();
-    let (server, port) =
-        crate::intake::start_public_listener(config.port, &root, Arc::clone(&intake))?;
+    let listener = TcpListener::bind(("127.0.0.1", config.port))
+        .await
+        .map_err(|e| e.to_string())?;
+    let port = listener.local_addr().map_err(|e| e.to_string())?.port();
     let token = crate::leases_token();
+    let (shutdown, _) = watch::channel(false);
     let shared = Arc::new(Shared {
         root: root.clone(),
         token: token.clone(),
@@ -70,28 +101,85 @@ pub fn run_service(config: GatewayConfig) -> Result<(), String> {
         provider_gate: Mutex::new(()),
         published: Mutex::new(None),
         guard: Mutex::new(WorkerRoot::new(&root).map_err(|e| e.to_string())?),
+        shutdown,
     });
     publish(&shared, &token)?;
 
-    while !shared.stopping.load(Ordering::SeqCst) && !intake.fatal() {
-        match server.recv_timeout(Duration::from_millis(200)) {
-            Ok(Some(request)) => {
-                let shared = Arc::clone(&shared);
-                thread::spawn(move || handle(shared, request));
+    let app = Router::new()
+        .fallback(any(dispatch))
+        .layer(tower_http::limit::RequestBodyLimitLayer::new(BODY_LIMIT))
+        .layer(axum::extract::DefaultBodyLimit::max(BODY_LIMIT))
+        .with_state(Arc::clone(&shared));
+    let slots = Arc::new(Semaphore::new(CONNECTION_LIMIT));
+    let mut shutdown_rx = shared.shutdown.subscribe();
+    let mut connections = tokio::task::JoinSet::new();
+    let fatal = loop {
+        tokio::select! {
+            changed = shutdown_rx.changed() => {
+                let _ = changed;
+                break None;
             }
-            Ok(None) => {}
-            Err(_) => break,
+            accepted = listener.accept() => {
+                match accepted {
+                    Ok((stream, _)) => {
+                        let Ok(permit) = Arc::clone(&slots).try_acquire_owned() else {
+                            drop(stream);
+                            continue;
+                        };
+                        let app = app.clone();
+                        let shutdown_rx = shared.shutdown.subscribe();
+                        connections.spawn(async move {
+                            let _permit = permit;
+                            serve_connection(stream, app, shutdown_rx).await;
+                        });
+                    }
+                    Err(error) if transient_accept(&error) => {
+                        tokio::time::sleep(Duration::from_millis(50)).await;
+                    }
+                    Err(error) => break Some(error.to_string()),
+                }
+            }
+            Some(_) = connections.join_next(), if !connections.is_empty() => {}
+        }
+    };
+
+    let drain = async { while connections.join_next().await.is_some() {} };
+    let _ = tokio::time::timeout(SHUTDOWN_DRAIN, drain).await;
+    connections.abort_all();
+    withdraw(&shared);
+    match fatal {
+        Some(error) => Err(format!("Public gateway listener failed: {error}")),
+        None => Ok(()),
+    }
+}
+
+async fn serve_connection(stream: TcpStream, app: Router, mut shutdown: watch::Receiver<bool>) {
+    let io = TokioIo::new(stream);
+    let mut builder = http1::Builder::new();
+    builder
+        .timer(TokioTimer::new())
+        .header_read_timeout(IO_TIMEOUT)
+        .max_header_size(HEADER_LIMIT);
+    let service = TowerToHyperService::new(app);
+    let mut connection = std::pin::pin!(builder.serve_connection(io, service));
+    tokio::select! {
+        _ = connection.as_mut() => {}
+        changed = shutdown.changed() => {
+            let _ = changed;
+            connection.as_mut().graceful_shutdown();
+            let _ = connection.await;
         }
     }
-    intake.begin_shutdown_flush();
-    intake.wait_for_shutdown_flush();
-    intake.stop_listener();
-    withdraw(&shared);
-    if intake.fatal() {
-        Err("Public gateway listener failed".into())
-    } else {
-        Ok(())
-    }
+}
+
+fn transient_accept(error: &std::io::Error) -> bool {
+    matches!(
+        error.kind(),
+        std::io::ErrorKind::WouldBlock
+            | std::io::ErrorKind::Interrupted
+            | std::io::ErrorKind::ConnectionAborted
+            | std::io::ErrorKind::TimedOut
+    ) || matches!(error.raw_os_error(), Some(11 | 23 | 24 | 10024))
 }
 
 fn publish(shared: &Shared, token: &str) -> Result<(), String> {
@@ -163,210 +251,178 @@ fn withdraw(shared: &Shared) {
     }
 }
 
-fn handle(shared: Arc<Shared>, mut request: Request) {
+async fn dispatch(State(shared): State<Arc<Shared>>, request: Request<Body>) -> Response {
     let method = request.method().clone();
-    let url = request.url().to_string();
-    let (path, query) = split_url(&url);
-    let headers = header_map(&request);
-    let host = headers.get("host").cloned().unwrap_or_default();
-    let origin = headers.get("origin").cloned();
-    let fetch_site = headers.get("sec-fetch-site").cloned();
+    let uri = request.uri().clone();
+    let path = uri.path().to_string();
+    let query = query_map(uri.query().unwrap_or(""));
+    let headers = request.headers().clone();
+    let host = header_text(&headers, header::HOST).unwrap_or_default();
+    let origin = header_text(&headers, header::ORIGIN);
+    let fetch_site = header_text(&headers, "sec-fetch-site");
     let cookie_name = format!("fqdb_{}", cookie_port(&host, shared.port));
-    let owner = headers
-        .get("authorization")
-        .and_then(|value| value.strip_prefix("Bearer "))
+    let owner = header_text(&headers, header::AUTHORIZATION)
+        .and_then(|value| value.strip_prefix("Bearer ").map(str::to_string))
         .is_some_and(|token| token == shared.token);
     let browser = if owner {
         false
     } else {
-        cookie_value(headers.get("cookie").map(String::as_str), &cookie_name)
-            .is_some_and(|cookie| shared.leases.lock().unwrap().authenticated(&cookie))
+        cookie_value(
+            header_text(&headers, header::COOKIE).as_deref(),
+            &cookie_name,
+        )
+        .is_some_and(|cookie| shared.leases.lock().unwrap().authenticated(&cookie))
     };
     let authenticated = owner || browser;
-    let base = format!("http://{host}");
     let host_only = host
         .split(':')
         .next()
         .unwrap_or(&host)
-        .trim_matches(|ch| ch == '[' || ch == ']');
+        .trim_matches(|ch| ch == '[' || ch == ']')
+        .to_string();
     let gate = authorize(&RequestFacts {
         path: path.clone(),
-        host: host_only.to_string(),
-        base,
+        host: host_only,
+        base: format!("http://{host}"),
         origin,
         fetch_site,
         authenticated,
     });
     if gate.status != 200 {
-        respond_json(
-            request,
-            gate.status,
-            json!({"error": gate.error.unwrap_or_default()}),
-            true,
+        return finish(
+            method,
+            json_response(
+                gate.status,
+                json!({"error": gate.error.unwrap_or_default()}),
+                true,
+            ),
         );
-        return;
     }
     if shared.stopping.load(Ordering::SeqCst) {
-        respond_json(
-            request,
-            503,
-            json!({"error": "worker_stopping", "retryable": true}),
-            true,
+        return finish(
+            method,
+            json_response(
+                503,
+                json!({"error": "worker_stopping", "retryable": true}),
+                true,
+            ),
         );
-        return;
     }
     if gate.check_root && shared.guard.lock().unwrap().checked().is_err() {
-        respond_json(
-            request,
-            503,
-            json!({"error": "Data directory unavailable", "type": "DataRootUnavailable"}),
-            true,
+        return finish(
+            method,
+            json_response(
+                503,
+                json!({"error": "Data directory unavailable", "type": "DataRootUnavailable"}),
+                true,
+            ),
         );
-        return;
-    }
-    if gate.needs_gateway && path != "/" {
-        // The resident listener keeps the gateway available for the process lifetime.
     }
 
-    if method == Method::Get || method == Method::Head {
-        handle_get(
-            shared,
-            request,
-            &path,
-            &query,
-            authenticated,
-            gate.management,
-            &cookie_name,
-            owner,
+    if method == Method::GET || method == Method::HEAD {
+        return finish(
+            method,
+            handle_get(
+                shared,
+                &path,
+                &query,
+                gate.management,
+                &cookie_name,
+                authenticated,
+            )
+            .await,
         );
-        return;
     }
-    if method == Method::Post {
-        let mut body = Vec::new();
-        if request
-            .as_reader()
-            .take((BODY_LIMIT + 1) as u64)
-            .read_to_end(&mut body)
-            .is_err()
-        {
-            respond_json(request, 400, json!({"error": "Invalid request body"}), true);
-            return;
-        }
+    if method == Method::POST {
+        let body = match tokio::time::timeout(IO_TIMEOUT, request.into_body().collect()).await {
+            Ok(Ok(collected)) => collected.to_bytes(),
+            Ok(Err(_)) => {
+                return json_response(400, json!({"error": "Invalid request body"}), true);
+            }
+            Err(_) => {
+                return json_response(408, json!({"error": "Request body timed out"}), true);
+            }
+        };
         if body.len() > BODY_LIMIT {
-            respond_json(
-                request,
-                413,
-                json!({"error": "Request body exceeds 2 MiB"}),
-                true,
-            );
-            return;
+            return json_response(413, json!({"error": "Request body exceeds 2 MiB"}), true);
         }
         let payload: Value = match serde_json::from_slice(&body) {
             Ok(Value::Object(map)) => Value::Object(map),
             _ => {
-                respond_json(
-                    request,
-                    422,
-                    json!({"detail": "Expected a JSON object"}),
-                    true,
-                );
-                return;
+                return json_response(422, json!({"detail": "Expected a JSON object"}), true);
             }
         };
-        handle_post(shared, request, &path, payload, owner, gate.management);
-        return;
+        return handle_post(shared, &path, payload, owner);
     }
-    respond_json(request, 404, json!({"detail": "Not Found"}), true);
+    json_response(404, json!({"detail": "Not Found"}), true)
 }
 
-#[allow(clippy::too_many_arguments)]
-fn handle_get(
+async fn handle_get(
     shared: Arc<Shared>,
-    request: Request,
     path: &str,
     query: &HashMap<String, String>,
-    authenticated: bool,
     management: bool,
     cookie_name: &str,
-    _owner: bool,
-) {
+    authenticated: bool,
+) -> Response {
     if path == "/healthz" {
-        respond_json(request, 200, json!({"pid": std::process::id()}), true);
-        return;
+        return json_response(200, json!({"pid": std::process::id()}), true);
     }
     if path == "/" {
         let session = query.get("session").cloned().unwrap_or_default();
         if !authenticated || query.contains_key("session") {
             let credential = shared.leases.lock().unwrap().exchange(&session);
             if credential.is_none() && !authenticated {
-                respond_text(
-                    request,
-                    401,
-                    "请运行 fqdb gateway --url-only 获取一次性管理链接。",
-                );
-                return;
+                return text_response(401, "请运行 fqdb gateway --url-only 获取一次性管理链接。");
             }
-            let mut response = Response::empty(303)
-                .with_header(header("Location", "/"))
-                .with_header(header("X-FQDB-Protocol-Version", PROTOCOL));
+            let mut response = Response::builder()
+                .status(StatusCode::SEE_OTHER)
+                .header(header::LOCATION, "/")
+                .header("X-FQDB-Protocol-Version", PROTOCOL)
+                .body(Body::empty())
+                .unwrap();
             if let Some(credential) = credential {
-                response.add_header(header(
-                    "Set-Cookie",
-                    &format!("{cookie_name}={credential}; Path=/; HttpOnly; SameSite=Strict"),
-                ));
+                let cookie =
+                    format!("{cookie_name}={credential}; Path=/; HttpOnly; SameSite=Strict");
+                response
+                    .headers_mut()
+                    .insert(header::SET_COOKIE, HeaderValue::from_str(&cookie).unwrap());
             }
-            let _ = request.respond(response);
-            return;
+            return response;
         }
-        serve_static(&shared, request, "index.html", false);
-        return;
+        return serve_static(&shared, "index.html");
     }
     if let Some(name) = path.strip_prefix("/static/") {
-        serve_static(&shared, request, name, true);
-        return;
+        return serve_static(&shared, name);
     }
     if path == "/api/health" {
-        respond_json(request, 200, health_body(&shared), true);
-        return;
+        return json_response(200, health_body(&shared), true);
     }
     if path == "/api/status" {
-        respond_json(request, 200, status_body(&shared), true);
-        return;
+        return json_response(200, status_body(&shared), true);
     }
     if path == "/api/logs" {
-        respond_json(
-            request,
+        return json_response(
             200,
             json!({"text": "Foreground service: logs are written to its terminal"}),
             true,
         );
-        return;
     }
     if path == "/api/reports" {
-        respond_json(request, 200, json!([]), true);
-        return;
+        return json_response(200, json!([]), true);
     }
     if let Some(name) = path.strip_prefix("/api/console/") {
-        respond_json(request, 200, console_body(&shared, name, management), true);
-        return;
+        return json_response(200, console_body(&shared, name, management), true);
     }
     if let Some(session) = path.strip_prefix("/api/gateway/") {
-        serve_events(shared, request, session);
-        return;
+        return serve_events(shared, session).await;
     }
-    respond_json(request, 404, json!({"detail": "Not Found"}), true);
+    json_response(404, json!({"detail": "Not Found"}), true)
 }
 
-fn handle_post(
-    shared: Arc<Shared>,
-    request: Request,
-    path: &str,
-    body: Value,
-    owner: bool,
-    management: bool,
-) {
+fn handle_post(shared: Arc<Shared>, path: &str, body: Value, owner: bool) -> Response {
     if let Some(name) = path.strip_prefix("/api/action/") {
-        match name {
+        return match name {
             "gateway_open" => {
                 let ttl = if owner {
                     body.get("ttl_seconds")
@@ -376,8 +432,7 @@ fn handle_post(
                     30
                 };
                 let ticket = shared.leases.lock().unwrap().open(owner, ttl);
-                respond_json(
-                    request,
+                json_response(
                     200,
                     json!({
                         "session_id": ticket.session_id,
@@ -387,7 +442,7 @@ fn handle_post(
                         "auto_seed": auto_seed(&shared),
                     }),
                     true,
-                );
+                )
             }
             "gateway_heartbeat" => {
                 let id = body.get("session_id").and_then(Value::as_str).unwrap_or("");
@@ -401,24 +456,22 @@ fn handle_post(
                 if let Some(seen) = seen {
                     payload["browser_seen"] = json!(seen);
                 }
-                respond_json(request, 200, payload, true);
+                json_response(200, payload, true)
             }
             "gateway_close" => {
                 let id = body.get("session_id").and_then(Value::as_str).unwrap_or("");
                 let grace = body.get("grace").and_then(Value::as_f64).unwrap_or(0.0);
                 match shared.leases.lock().unwrap().close(id, grace) {
-                    Ok(()) => respond_json(
-                        request,
-                        200,
-                        json!({"status": "closed", "gateway": true}),
-                        true,
-                    ),
-                    Err(error) => respond_json(request, 400, json!({"error": error}), true),
+                    Ok(()) => {
+                        json_response(200, json!({"status": "closed", "gateway": true}), true)
+                    }
+                    Err(error) => json_response(400, json!({"error": error}), true),
                 }
             }
             "shutdown" => {
-                respond_json(request, 200, json!({"status": "stopping"}), true);
                 shared.stopping.store(true, Ordering::SeqCst);
+                let _ = shared.shutdown.send(true);
+                json_response(200, json!({"status": "stopping"}), true)
             }
             "provider_start" => {
                 let _gate = shared.provider_gate.lock().unwrap();
@@ -430,11 +483,9 @@ fn handle_post(
                         view["provider"] = json!(true);
                         view["enabled"] = json!(true);
                         view["service_running"] = json!(true);
-                        respond_json(request, 200, view, true);
+                        json_response(200, view, true)
                     }
-                    Err(error) => {
-                        respond_json(request, 400, json!({"error": error}), true);
-                    }
+                    Err(error) => json_response(400, json!({"error": error}), true),
                 }
             }
             "provider_stop" => {
@@ -449,83 +500,86 @@ fn handle_post(
                         view["provider"] = json!(false);
                         view["enabled"] = json!(false);
                         view["service_running"] = json!(true);
-                        respond_json(request, 200, view, true);
+                        json_response(200, view, true)
                     }
-                    Err(error) => {
-                        respond_json(request, 400, json!({"error": error}), true);
-                    }
+                    Err(error) => json_response(400, json!({"error": error}), true),
                 }
             }
             "settings" => match persist_settings(&shared.root, &body) {
-                Ok(settings) => respond_json(request, 200, json!({"settings": settings}), true),
-                Err(error) => respond_json(request, 400, json!({"error": error}), true),
+                Ok(settings) => json_response(200, json!({"settings": settings}), true),
+                Err(error) => json_response(400, json!({"error": error}), true),
             },
             other => {
                 let capability = capability_for_action(other);
-                respond_json(
-                    request,
+                json_response(
                     501,
                     json!({"error": "capability_unavailable", "capability": capability}),
                     true,
-                );
+                )
             }
-        }
-        let _ = management;
-        return;
+        };
     }
     if path == "/api/query" || path == "/api/console/plan" {
-        respond_json(
-            request,
+        return json_response(
             501,
             json!({"error": "capability_unavailable", "capability": "publication"}),
             true,
         );
-        return;
     }
-    respond_json(request, 404, json!({"detail": "Not Found"}), true);
+    json_response(404, json!({"detail": "Not Found"}), true)
 }
 
-fn serve_events(shared: Arc<Shared>, request: Request, session: &str) {
+async fn serve_events(shared: Arc<Shared>, session: &str) -> Response {
     let connection = shared.leases.lock().unwrap().attach(session);
     let Some(connection) = connection else {
-        respond_json(
-            request,
-            410,
-            json!({"error": "Gateway session has ended"}),
-            true,
-        );
-        return;
+        return json_response(410, json!({"error": "Gateway session has ended"}), true);
     };
-    let mut writer = request.into_writer();
-    let header = format!(
-        "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream; charset=utf-8\r\nCache-Control: no-store\r\nX-FQDB-Protocol-Version: {PROTOCOL}\r\nX-Accel-Buffering: no\r\n\r\n"
+    let session = session.to_string();
+    let (tx, rx) = tokio::sync::mpsc::channel(4);
+    tokio::spawn(async move {
+        for _ in 0..1800 {
+            if shared.stopping.load(Ordering::SeqCst) {
+                break;
+            }
+            let (active, seen) = shared.leases.lock().unwrap().heartbeat(&session, true);
+            let mut payload =
+                json!({"session_id": session, "active": active, "auto_seed": auto_seed(&shared)});
+            if let Some(seen) = seen {
+                payload["browser_seen"] = json!(seen);
+            }
+            if tx
+                .send(Ok::<_, Infallible>(
+                    Event::default().data(payload.to_string()),
+                ))
+                .await
+                .is_err()
+                || !active
+            {
+                break;
+            }
+            tokio::time::sleep(Duration::from_secs(2)).await;
+        }
+        shared.leases.lock().unwrap().detach(&session, &connection);
+    });
+    let mut response = Sse::new(EventStream(ReceiverStream::new(rx))).into_response();
+    response.headers_mut().insert(
+        "X-FQDB-Protocol-Version",
+        HeaderValue::from_static(PROTOCOL),
     );
-    if writer.write_all(header.as_bytes()).is_err() {
-        shared.leases.lock().unwrap().detach(session, &connection);
-        return;
+    response
+        .headers_mut()
+        .insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
+    response
+}
+
+struct EventStream(ReceiverStream<Result<Event, Infallible>>);
+
+impl Stream for EventStream {
+    type Item = Result<Event, Infallible>;
+
+    fn poll_next(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<Self::Item>> {
+        Pin::new(&mut self.0).poll_next(cx)
     }
-    for _ in 0..1800 {
-        if shared.stopping.load(Ordering::SeqCst) {
-            break;
-        }
-        let (active, seen) = shared.leases.lock().unwrap().heartbeat(session, true);
-        let mut payload =
-            json!({"session_id": session, "active": active, "auto_seed": auto_seed(&shared)});
-        if let Some(seen) = seen {
-            payload["browser_seen"] = json!(seen);
-        }
-        let frame = format!("data: {payload}\n\n");
-        if writer
-            .write_all(frame.as_bytes())
-            .and_then(|_| writer.flush())
-            .is_err()
-            || !active
-        {
-            break;
-        }
-        thread::sleep(Duration::from_secs(2));
-    }
-    shared.leases.lock().unwrap().detach(session, &connection);
 }
 
 fn health_body(shared: &Shared) -> Value {
@@ -689,30 +743,26 @@ fn auto_seed(shared: &Shared) -> bool {
         .unwrap_or(true)
 }
 
-fn serve_static(shared: &Shared, request: Request, name: &str, _cached: bool) {
+fn serve_static(shared: &Shared, name: &str) -> Response {
     if !valid_asset(name) {
-        let _ = request.respond(Response::empty(404));
-        return;
+        return StatusCode::NOT_FOUND.into_response();
     }
     let path = shared.frontend.join(name);
     match fs::read(&path) {
-        Ok(bytes) => {
-            let mime = mime_for(name);
-            let response = Response::from_data(bytes)
-                .with_header(header("Content-Type", mime))
-                .with_header(header("X-FQDB-Protocol-Version", PROTOCOL))
-                .with_header(header("X-Content-Type-Options", "nosniff"))
-                .with_header(header(
-                    "Content-Security-Policy",
-                    "default-src 'self'; style-src 'self'; script-src 'self'; frame-ancestors 'none'",
-                ))
-                .with_header(header("Referrer-Policy", "no-referrer"))
-                .with_header(header("Cache-Control", "no-store"));
-            let _ = request.respond(response);
-        }
-        Err(_) => {
-            let _ = request.respond(Response::empty(404));
-        }
+        Ok(bytes) => Response::builder()
+            .status(StatusCode::OK)
+            .header(header::CONTENT_TYPE, mime_for(name))
+            .header("X-FQDB-Protocol-Version", PROTOCOL)
+            .header("X-Content-Type-Options", "nosniff")
+            .header(
+                "Content-Security-Policy",
+                "default-src 'self'; style-src 'self'; script-src 'self'; frame-ancestors 'none'",
+            )
+            .header("Referrer-Policy", "no-referrer")
+            .header(header::CACHE_CONTROL, "no-store")
+            .body(Body::from(bytes))
+            .unwrap(),
+        Err(_) => StatusCode::NOT_FOUND.into_response(),
     }
 }
 
@@ -741,52 +791,62 @@ fn mime_for(name: &str) -> &'static str {
     }
 }
 
-fn respond_json(request: Request, status: u16, body: Value, protocol: bool) {
+fn json_response(status: u16, body: Value, protocol: bool) -> Response {
     let bytes = serde_json::to_vec(&body).unwrap_or_else(|_| b"{}".to_vec());
-    let mut response = Response::from_data(bytes)
-        .with_status_code(StatusCode(status))
-        .with_header(header("Content-Type", "application/json"))
-        .with_header(header("X-Content-Type-Options", "nosniff"))
-        .with_header(header("Cache-Control", "no-store"));
+    let mut response = Response::builder()
+        .status(StatusCode::from_u16(status).unwrap_or(StatusCode::INTERNAL_SERVER_ERROR))
+        .header(header::CONTENT_TYPE, "application/json")
+        .header("X-Content-Type-Options", "nosniff")
+        .header(header::CACHE_CONTROL, "no-store")
+        .body(Body::from(bytes))
+        .unwrap();
     if protocol {
-        response.add_header(header("X-FQDB-Protocol-Version", PROTOCOL));
+        response.headers_mut().insert(
+            "X-FQDB-Protocol-Version",
+            HeaderValue::from_static(PROTOCOL),
+        );
     }
-    let _ = request.respond(response);
+    response
 }
 
-fn respond_text(request: Request, status: u16, body: &str) {
-    let response = Response::from_string(body)
-        .with_status_code(StatusCode(status))
-        .with_header(header("Content-Type", "text/plain; charset=utf-8"))
-        .with_header(header("X-FQDB-Protocol-Version", PROTOCOL));
-    let _ = request.respond(response);
+fn text_response(status: u16, body: &str) -> Response {
+    Response::builder()
+        .status(StatusCode::from_u16(status).unwrap_or(StatusCode::INTERNAL_SERVER_ERROR))
+        .header(header::CONTENT_TYPE, "text/plain; charset=utf-8")
+        .header("X-FQDB-Protocol-Version", PROTOCOL)
+        .body(Body::from(body.to_string()))
+        .unwrap()
 }
 
-fn header(name: &str, value: &str) -> Header {
-    Header::from_bytes(name.as_bytes(), value.as_bytes()).unwrap()
+fn finish(method: Method, mut response: Response) -> Response {
+    if method == Method::HEAD {
+        let len = response
+            .headers()
+            .get(header::CONTENT_LENGTH)
+            .cloned()
+            .or_else(|| response.body().size_hint().exact().map(HeaderValue::from));
+        *response.body_mut() = Body::empty();
+        if let Some(len) = len {
+            response.headers_mut().insert(header::CONTENT_LENGTH, len);
+        }
+    }
+    response
 }
 
-fn header_map(request: &Request) -> HashMap<String, String> {
-    request
-        .headers()
-        .iter()
-        .map(|header| {
-            (
-                header.field.as_str().to_string().to_ascii_lowercase(),
-                header.value.as_str().to_string(),
-            )
-        })
-        .collect()
+fn header_text(headers: &HeaderMap, name: impl header::AsHeaderName) -> Option<String> {
+    headers
+        .get(name)
+        .and_then(|value| value.to_str().ok())
+        .map(str::to_string)
 }
 
-fn split_url(url: &str) -> (String, HashMap<String, String>) {
-    let (path, query) = url.split_once('?').unwrap_or((url, ""));
+fn query_map(query: &str) -> HashMap<String, String> {
     let mut params = HashMap::new();
     for pair in query.split('&').filter(|item| !item.is_empty()) {
         let (key, value) = pair.split_once('=').unwrap_or((pair, ""));
         params.insert(key.to_string(), value.to_string());
     }
-    (path.to_string(), params)
+    params
 }
 
 fn cookie_port(host: &str, fallback: u16) -> u16 {

@@ -1,7 +1,6 @@
 //! Resident HTTP gateway: login leases, protocol headers, and read-only workbench routes.
 
 mod http;
-mod intake;
 mod leases;
 mod policy;
 

@@ -16,6 +16,7 @@ pub struct Access {
     pub error: Option<String>,
     pub management: bool,
     pub check_root: bool,
+    #[allow(dead_code)]
     pub needs_gateway: bool,
 }
 
