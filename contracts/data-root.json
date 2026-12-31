@@ -1,0 +1,36 @@
+{
+  "schema_version": 1,
+  "layout_marker": {
+    "path": ".state/layout.json",
+    "schema_version": 3,
+    "mode": "canonical"
+  },
+  "directories": [
+    "catalog",
+    "data",
+    ".state/state",
+    ".state/staging",
+    ".state/imports",
+    ".state/logs"
+  ],
+  "identity": {
+    "path": ".state/root-id.json",
+    "rule": "Stop if the saved root is missing or replaced; never redirect a saved root to another disk."
+  },
+  "locks": [
+    {
+      "path": ".state/state/service.lock",
+      "purpose": "exclusive owner of the resident service"
+    },
+    {
+      "path": ".state/state/startup.lock",
+      "purpose": "serialize service startup"
+    }
+  ],
+  "sqlite": {
+    "path": ".state/state/index.sqlite3",
+    "user_version": 2
+  },
+  "fastresume_glob": ".state/state/{infohash}.fastresume",
+  "btmeta": "native BitTorrent metadata stays under private runtime state; catalog/ and data/ remain mirrored"
+}

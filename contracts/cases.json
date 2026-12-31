@@ -1,0 +1,46 @@
+{
+  "schema_version": 1,
+  "backends": [
+    "java-http",
+    "java-stdin",
+    "rust-http",
+    "rust-stdin"
+  ],
+  "cases": [
+    {
+      "id": "http.protocol.header",
+      "transport": "http",
+      "summary": "Authenticated responses carry X-FQDB-Protocol-Version: 2"
+    },
+    {
+      "id": "http.auth.required",
+      "transport": "http",
+      "summary": "Unauthenticated /api/health returns 401"
+    },
+    {
+      "id": "http.health.shape",
+      "transport": "http",
+      "summary": "GET /api/health matches the health schema; optional capabilities are all true on Java"
+    },
+    {
+      "id": "http.settings.capabilities",
+      "transport": "http",
+      "summary": "GET /api/console/settings keeps existing permission flags and adds optional capabilities"
+    },
+    {
+      "id": "stdin.frame.jobs.wait_states",
+      "transport": "stdin",
+      "summary": "Positive management frame jobs.wait_states returns a result array"
+    },
+    {
+      "id": "stdin.frame.schema.version",
+      "transport": "stdin",
+      "summary": "schema.version accepts version and frequencies"
+    },
+    {
+      "id": "stdin.unknown.operation",
+      "transport": "stdin",
+      "summary": "Unknown management operation returns an error object"
+    }
+  ]
+}

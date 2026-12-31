@@ -62,7 +62,7 @@ def pytest_collection_modifyitems(items):
         elif name.startswith("test_java_"):
             item.add_marker(pytest.mark.java)
             item.add_marker(pytest.mark.integration)
-        elif any(token in name for token in ("gateway", "console", "web", "service", "workbench", "overview", "upgrade", "mcp", "sync", "subscription")):
+        elif name == "test_contract_runtime.py" or any(token in name for token in ("gateway", "console", "web", "service", "workbench", "overview", "upgrade", "mcp", "sync", "subscription")):
             item.add_marker(pytest.mark.integration)
         else:
             item.add_marker(pytest.mark.unit)

@@ -464,6 +464,7 @@ public final class GatewayHttp implements DisposableBean, org.freequantdb.runtim
                 health.put("protocol_version", org.freequantdb.common.BuildMetadata.protocolVersion());
                 String version = effectiveVersion();
                 if (version != null && !version.isBlank()) health.put("version", version);
+                health.put("capabilities", org.freequantdb.common.BackendCapabilities.current());
                 respond(request,x,new Reply(200,health));
             } else if (path.equals("/api/reports")) {
                 var db = LocalFileEvidence.checked(dataDir,".state/state/index.sqlite3");
@@ -493,6 +494,7 @@ public final class GatewayHttp implements DisposableBean, org.freequantdb.runtim
                             "Linux".equalsIgnoreCase(System.getProperty("os.name"))));
                     if (seedControlSocket() != null) result.put("easytier_can_manage_seed", true);
                     if (name.equals("settings")) result.putAll(json.convertValue(workbench.settings(),OBJECT));
+                    result.put("capabilities", org.freequantdb.common.BackendCapabilities.current());
                     respond(request,x,new Reply(200,result));
                     return;
                 }

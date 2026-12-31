@@ -1,4 +1,4 @@
-import { renderMarkup } from "../vue-workbench.js";
+import { renderMarkup, workbench, capabilityEnabled, rememberCapabilities } from "../vue-workbench.js";
 import {
   $,
   $$,
@@ -21,13 +21,27 @@ const tabs = [
 
 export async function settings(ctx) {
   const requested = ctx.routeParams.get("tab") || ctx.state.settingsTab;
-  const selected = tabs.some(([key]) => key === requested) ? requested : "transfer";
-  ctx.state.settingsTab = selected;
-  const r = selected === "sources" ? null : await ctx.api("settings");
+  let r = null;
+  let settingsError = null;
+  try {
+    r = await ctx.api("settings");
+  } catch (error) {
+    settingsError = error;
+  }
   if (!ctx.live()) return;
+  if (r) {
+    rememberCapabilities(workbench, r);
+    workbench.syncCapabilities?.();
+  }
+  const capabilitySource = r || workbench;
+  const visibleTabs = tabs.filter(([key]) => key !== "easytier" || capabilityEnabled(capabilitySource, "easytier"));
+  const selected = visibleTabs.some(([key]) => key === requested) ? requested : "transfer";
+  ctx.state.settingsTab = selected;
+  // Sources keeps its local retry control when the first settings read fails.
+  if (settingsError && selected !== "sources") throw settingsError;
   const cfg = r?.settings;
   renderMarkup($("#view"), `
-    <nav class="detail-tabs tabs" id="settings-tabs" aria-label="设置分类">${tabs
+    <nav class="detail-tabs tabs" id="settings-tabs" aria-label="设置分类">${visibleTabs
       .map(
         ([k, t]) =>
           `<button type="button" data-settings-tab="${k}" class="tab${k === selected ? " active" : ""}" aria-selected="${k === selected}">${t}</button>`,
@@ -187,18 +201,18 @@ export async function settings(ctx) {
     schedule.onclick = () => subscription.open(null, schedule);
     ctx.run(() => mountCatalogSource(ctx, $(".catalog-source"), updateSchedule));
   } else if (selected === "storage") {
-    await bindStorageSettings(ctx, $('[data-settings-section="storage"]'))();
+    await bindStorageSettings(ctx, $('[data-settings-section="storage"]'), r || workbench)();
   } else if (selected === "easytier") {
     const panel = $('[data-settings-section="easytier"]');
-    if (r.easytier_can_manage_seed === true) {
+    if (r?.easytier_can_manage_seed === true) {
       await bindEasyTierSeed(ctx, panel, true);
-    } else if (r.easytier_can_manage === false) {
+    } else if (r?.easytier_can_manage === false) {
       await bindEasyTierSeed(ctx, panel, false);
     } else {
       await bindEasyTierSettings(ctx, panel, {
-        canJoin: r.easytier_can_join_public === true,
-        canHost: r.easytier_can_host === true,
-        canIsolate: r.easytier_can_isolate === true,
+        canJoin: r?.easytier_can_join_public === true,
+        canHost: r?.easytier_can_host === true,
+        canIsolate: r?.easytier_can_isolate === true,
       });
     }
   } else if (selected === "nodes") {

@@ -1,0 +1,12 @@
+{
+  "schema_version": 1,
+  "capability_unavailable": {
+    "when": "A deferred capability is advertised as false and a client still calls the corresponding action or operation.",
+    "http_status": 501,
+    "body": {
+      "error": "capability_unavailable",
+      "capability": "<name>"
+    },
+    "java_phase0": "Documented only. Current Java backend advertises every capability as true and does not emit this error."
+  }
+}

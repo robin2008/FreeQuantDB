@@ -9,7 +9,7 @@ import {
   scopeLabel,
 } from "./ui.js";
 import { routes } from "./routes.js";
-import { mountWorkbench, renderContent, renderMarkup, shallowReactive, workbench } from "./vue-workbench.js";
+import { mountWorkbench, renderContent, renderMarkup, shallowReactive, workbench, capabilityEnabled, rememberCapabilities } from "./vue-workbench.js";
 import { createUpgradeDialog } from "./components/upgrade-dialog.js";
 
 mountWorkbench($("#fqdb-workbench"));
@@ -95,9 +95,30 @@ function applyUpgradeHint(hint) {
 
 const upgradeDialog = createUpgradeDialog({ onStateChange: applyUpgradeHint, request, toast });
 const connectionButton = $("#connection");
-if (connectionButton) connectionButton.onclick = () => upgradeDialog.open();
 const upgradeTrigger = $("#upgrade-trigger");
-if (upgradeTrigger) upgradeTrigger.onclick = () => upgradeDialog.open();
+
+function applyUpgradeChrome() {
+  const enabled = capabilityEnabled(workbench, "upgrade");
+  workbench.upgradeEnabled = enabled;
+  if (connectionButton) connectionButton.onclick = enabled ? () => upgradeDialog.open() : null;
+  if (upgradeTrigger) {
+    upgradeTrigger.onclick = enabled ? () => upgradeDialog.open() : null;
+    if (!enabled) upgradeTrigger.hidden = true;
+  }
+  if (!enabled) upgradeDialog.close();
+}
+
+applyUpgradeChrome();
+workbench.syncCapabilities = applyUpgradeChrome;
+
+async function refreshCapabilities() {
+  try {
+    rememberCapabilities(workbench, await request("/api/health"));
+  } catch {
+    // Missing health details keep the historical upgrade and settings entries.
+  }
+  applyUpgradeChrome();
+}
 
 let reopeningGateway = null;
 
@@ -899,6 +920,7 @@ const gatewayInitialization = run(async () => {
   } else await heartbeatGateway();
   if (gatewayClosed) return;
   attachGatewayStream(gatewaySession);
+  await refreshCapabilities();
   await readSummary();
   await render();
   postponeOverviewPoll();

@@ -4,6 +4,20 @@ import {
 
 export { h, nextTick, shallowReactive };
 
+/** Optional backend capability flags. A missing field keeps today's behavior. */
+export function capabilityEnabled(source, name) {
+  const capabilities = source?.capabilities;
+  if (!capabilities || typeof capabilities !== "object" || !(name in capabilities)) return true;
+  return capabilities[name] !== false;
+}
+
+export function rememberCapabilities(target, source) {
+  if (source && typeof source === "object" && source.capabilities && typeof source.capabilities === "object") {
+    target.capabilities = source.capabilities;
+  }
+  return target;
+}
+
 export const workbench = shallowReactive({
   activePage: null,
   title: "看板",
@@ -13,6 +27,8 @@ export const workbench = shallowReactive({
   updateAvailable: false,
   latestVersion: null,
   upgradeState: "idle",
+  capabilities: null,
+  upgradeEnabled: true,
 });
 
 function vnode(node, shell = false) {
@@ -24,11 +40,11 @@ function vnode(node, shell = false) {
     if (node.id === "connection") return h(node.localName, {
       ...props,
       class: [props.class, { online: workbench.online }],
-      title: `${workbench.connection}（点击查看版本与更新）`,
+      title: workbench.upgradeEnabled === false ? workbench.connection : `${workbench.connection}（点击查看版本与更新）`,
     }, workbench.connection);
     if (node.id === "upgrade-trigger") {
       const active = ["starting", "stopping", "verifying", "installing", "restarting", "verifying_health", "rolling_back"].includes(workbench.upgradeState);
-      const visible = active || workbench.updateAvailable;
+      const visible = workbench.upgradeEnabled !== false && (active || workbench.updateAvailable);
       const label = active ? "升级中…" : workbench.latestVersion ? `可更新 v${workbench.latestVersion}` : "可更新";
       return h(node.localName, {
         ...props,
