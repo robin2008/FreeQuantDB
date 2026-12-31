@@ -73,7 +73,40 @@ def _source_jar(path):
     raise CoreUnavailable("Maven 正在构建工作台，请等待构建结束后重试。")
 
 
+def selected_backend():
+    backend = os.environ.get("FQDB_BACKEND", "java").strip().lower() or "java"
+    if backend not in {"java", "rust"}:
+        raise CoreUnavailable("FQDB_BACKEND must be java or rust")
+    return backend
+
+
+def _rust_command():
+    explicit = os.environ.get("FQDB_RUST_CORE")
+    if explicit:
+        binary = Path(explicit)
+        if binary.is_file():
+            return [str(binary)]
+        raise CoreUnavailable("找不到 FQDB_RUST_CORE 指定的 fqdb-core。")
+    package = Path(__file__).resolve().parents[1]
+    names = ["fqdb-core.exe", "fqdb-core"] if os.name == "nt" else ["fqdb-core"]
+    roots = []
+    if package.parent.name == "src":
+        roots.append(package.parents[2] / "core-rs" / "target")
+    for root in roots:
+        for profile in ("debug", "release"):
+            for name in names:
+                candidate = root / profile / name
+                if candidate.is_file():
+                    return [str(candidate)]
+    found = shutil.which(names[0] if os.name != "nt" else "fqdb-core.exe") or shutil.which("fqdb-core")
+    if found:
+        return [found]
+    raise CoreUnavailable("找不到 Rust fqdb-core。源码开发请先运行 cargo build --manifest-path core-rs/Cargo.toml。")
+
+
 def _command():
+    if selected_backend() == "rust":
+        return _rust_command()
     package = Path(__file__).resolve().parents[1]
     jar = package / "_jvm" / "fqdb-core.jar"
     options = []

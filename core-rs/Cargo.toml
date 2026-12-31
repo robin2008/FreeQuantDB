@@ -1,0 +1,23 @@
+[workspace]
+members = ["crates/fqdb-store", "crates/fqdb-core"]
+resolver = "2"
+
+[workspace.package]
+edition = "2021"
+license = "Apache-2.0"
+version = "0.2.9"
+publish = false
+
+[workspace.dependencies]
+fqdb-store = { path = "crates/fqdb-store" }
+libc = "0.2"
+rusqlite = { version = "0.32", features = ["bundled"] }
+same-file = "1"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+thiserror = "2"
+uuid = { version = "=1.18.1", features = ["v4"] }
+
+[profile.release]
+lto = false
+codegen-units = 16

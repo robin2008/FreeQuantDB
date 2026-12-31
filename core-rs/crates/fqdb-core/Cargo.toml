@@ -1,0 +1,15 @@
+[package]
+name = "fqdb-core"
+description = "FreeQuantDB M1 headless stdin/stdout process skeleton"
+edition.workspace = true
+license.workspace = true
+version.workspace = true
+publish.workspace = true
+
+[[bin]]
+name = "fqdb-core"
+path = "src/main.rs"
+
+[dependencies]
+fqdb-store.workspace = true
+serde_json.workspace = true
