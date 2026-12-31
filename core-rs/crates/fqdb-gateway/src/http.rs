@@ -9,7 +9,7 @@ use std::time::Duration;
 
 use fqdb_store::{read_settings, write_settings, RootFileLock, WorkerRoot};
 use serde_json::{json, Map, Value};
-use tiny_http::{Header, Method, Request, Response, Server, StatusCode};
+use tiny_http::{Header, Method, Request, Response, StatusCode};
 
 use crate::leases::GatewayLeases;
 use crate::policy::{authorize, permission_flags, RequestFacts};
@@ -54,13 +54,9 @@ pub fn run_service(config: GatewayConfig) -> Result<(), String> {
         .get("auto_seed")
         .and_then(Value::as_bool)
         .unwrap_or(true);
-    let listen = format!("127.0.0.1:{}", config.port);
-    let server = Server::http(&listen).map_err(|e| e.to_string())?;
-    let port = server
-        .server_addr()
-        .to_ip()
-        .map(|addr| addr.port())
-        .unwrap_or(config.port);
+    let listener_stopping = Arc::new(AtomicBool::new(false));
+    let (server, port) =
+        crate::intake::start_public_listener(config.port, Arc::clone(&listener_stopping))?;
     let token = crate::leases_token();
     let shared = Arc::new(Shared {
         root: root.clone(),
@@ -85,6 +81,7 @@ pub fn run_service(config: GatewayConfig) -> Result<(), String> {
             Err(_) => break,
         }
     }
+    listener_stopping.store(true, Ordering::SeqCst);
     withdraw(&shared);
     Ok(())
 }
