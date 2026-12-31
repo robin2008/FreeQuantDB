@@ -3,13 +3,9 @@
 from __future__ import annotations
 
 import json
-import os
 from pathlib import Path
 
 import pytest
-
-if "rust-http" in os.environ.get("FQDB_CONTRACT_BACKENDS", ""):
-    os.environ["FQDB_BACKEND"] = "rust"
 
 from contract_backends import open_backend, selected_backends
 from fqdb.util import FQDBError

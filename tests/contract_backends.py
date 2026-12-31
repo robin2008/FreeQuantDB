@@ -6,7 +6,7 @@ import os
 
 import httpx
 
-from fqdb.backend.spring import manage
+from fqdb.backend.spring import manage, selected_backend
 from fqdb.config import Config
 from workbench_http import Resident
 
@@ -71,11 +71,22 @@ class JavaStdinBackend:
         return
 
 
+def _select_runtime(name):
+    from fqdb.backend import spring
+
+    desired = "rust" if name == "rust-http" else "java"
+    current = selected_backend()
+    if current != desired:
+        spring.core.close()
+        spring.core.after_fork()
+    os.environ["FQDB_BACKEND"] = desired
+
+
 def open_backend(name, root):
+    _select_runtime(name)
     if name == "java-http":
         return JavaHttpBackend(root)
     if name == "rust-http":
-        os.environ["FQDB_BACKEND"] = "rust"
         backend = JavaHttpBackend(root)
         backend.name = "rust-http"
         return backend

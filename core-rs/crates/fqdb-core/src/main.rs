@@ -4,7 +4,7 @@ use std::process::{Command, Stdio};
 use std::thread;
 use std::time::{Duration, Instant};
 
-use fqdb_gateway::{locate_frontend, prepare_root, run_service, GatewayConfig};
+use fqdb_gateway::{locate_frontend, prepare_root, run_service, service_root, GatewayConfig};
 use fqdb_store::{handle_management, RootFileLock, StoreError};
 use serde_json::{json, Value};
 
@@ -45,10 +45,12 @@ fn hold_lock(path: &str) -> Result<(), StoreError> {
 fn service_run(args: &[String]) -> Result<(), String> {
     let root = parse_data_dir(args)?;
     let root = prepare_root(&root)?;
-    let port = std::env::var("FQDB_WEB_PORT")
-        .ok()
-        .and_then(|value| value.parse().ok())
-        .unwrap_or(0);
+    let port = match std::env::var("FQDB_WEB_PORT") {
+        Err(_) => 0,
+        Ok(value) => value
+            .parse::<u16>()
+            .map_err(|_| "Service port must be an integer between 0 and 65535".to_string())?,
+    };
     run_service(GatewayConfig {
         root,
         port,
@@ -126,19 +128,40 @@ fn management(request: &Value) -> Value {
 }
 
 fn worker_endpoint(args: &Value) -> Result<Value, StoreError> {
-    let root = PathBuf::from(required_root(args)?);
+    let root = requested_root(args)?;
     Ok(read_endpoint(&root).unwrap_or(Value::Null))
 }
 
 fn worker_start(args: &Value) -> Result<Value, StoreError> {
-    let root = PathBuf::from(required_root(args)?);
+    let root = requested_root(args)?;
     if let Some(endpoint) = read_endpoint(&root) {
         return Ok(json!({"endpoint": endpoint}));
     }
-    let port = args.get("port").and_then(Value::as_u64).unwrap_or(0);
+    let port = parse_port(args)?;
     let _startup = RootFileLock::acquire(&root.join(".state/state/startup.lock"))?;
     if let Some(endpoint) = read_endpoint(&root) {
         return Ok(json!({"endpoint": endpoint}));
+    }
+    let deadline = Instant::now() + Duration::from_secs(45);
+    loop {
+        if let Some(endpoint) = read_endpoint(&root) {
+            return Ok(json!({"endpoint": endpoint}));
+        }
+        match RootFileLock::acquire_timeout(
+            &root.join(".state/state/service.lock"),
+            Duration::from_secs(0),
+        ) {
+            Ok(_released) => break,
+            Err(StoreError::LockBusy) => {
+                if Instant::now() >= deadline {
+                    return Err(StoreError::storage(
+                        "Existing owner has not finished stopping; inspect service.log",
+                    ));
+                }
+                thread::sleep(Duration::from_millis(100));
+            }
+            Err(error) => return Err(error),
+        }
     }
     let exe = std::env::current_exe().map_err(StoreError::from)?;
     let log = root.join(".state/logs/service.log");
@@ -157,18 +180,53 @@ fn worker_start(args: &Value) -> Result<Value, StoreError> {
         .stdin(Stdio::null())
         .stdout(Stdio::from(log_file.try_clone()?))
         .stderr(Stdio::from(log_file));
-    command.spawn().map_err(StoreError::from)?;
-    let deadline = Instant::now() + Duration::from_secs(45);
+    let mut child = command.spawn().map_err(StoreError::from)?;
     while Instant::now() < deadline {
         if let Some(endpoint) = read_endpoint(&root) {
+            thread::spawn(move || {
+                let _ = child.wait();
+            });
             return Ok(json!({"endpoint": endpoint}));
+        }
+        match child.try_wait() {
+            Ok(Some(_)) => {
+                return Err(StoreError::storage(format!(
+                    "Service failed to start; see {}",
+                    log.display()
+                )));
+            }
+            Ok(None) => {}
+            Err(error) => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return Err(StoreError::from(error));
+            }
         }
         thread::sleep(Duration::from_millis(100));
     }
+    let _ = child.kill();
+    let _ = child.wait();
     Err(StoreError::storage(format!(
         "Service failed to start; see {}",
         log.display()
     )))
+}
+
+fn requested_root(args: &Value) -> Result<PathBuf, StoreError> {
+    service_root(Path::new(required_root(args)?)).map_err(StoreError::invalid)
+}
+
+fn parse_port(args: &Value) -> Result<u16, StoreError> {
+    match args.get("port") {
+        None => Ok(0),
+        Some(value) => value
+            .as_u64()
+            .filter(|port| *port <= 65535)
+            .map(|port| port as u16)
+            .ok_or_else(|| {
+                StoreError::invalid("Service port must be an integer between 0 and 65535")
+            }),
+    }
 }
 
 fn read_endpoint(root: &Path) -> Option<Value> {
@@ -218,10 +276,36 @@ fn pid_is_alive(pid: u64) -> bool {
     {
         Path::new(&format!("/proc/{pid}")).exists()
     }
-    #[cfg(not(unix))]
+    #[cfg(windows)]
+    {
+        windows_pid_alive(pid)
+    }
+    #[cfg(not(any(unix, windows)))]
     {
         let _ = pid;
-        true
+        false
+    }
+}
+
+#[cfg(windows)]
+fn windows_pid_alive(pid: u64) -> bool {
+    use windows_sys::Win32::Foundation::{CloseHandle, STILL_ACTIVE};
+    use windows_sys::Win32::System::Threading::{
+        GetExitCodeProcess, OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION,
+    };
+
+    if pid == 0 || pid > u32::MAX as u64 {
+        return false;
+    }
+    unsafe {
+        let handle = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid as u32);
+        if handle.is_null() {
+            return false;
+        }
+        let mut code = 0u32;
+        let ok = GetExitCodeProcess(handle, &mut code);
+        CloseHandle(handle);
+        ok != 0 && code == STILL_ACTIVE as u32
     }
 }
 

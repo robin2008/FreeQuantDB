@@ -4,7 +4,7 @@ mod http;
 mod leases;
 mod policy;
 
-pub use http::{locate_frontend, prepare_root, run_service, GatewayConfig};
+pub use http::{locate_frontend, prepare_root, run_service, service_root, GatewayConfig};
 
 pub fn leases_token() -> String {
     use base64::Engine;

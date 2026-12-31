@@ -97,15 +97,56 @@ fn publish(shared: &Shared, token: &str) -> Result<(), String> {
     });
     let bytes = serde_json::to_vec(&record).map_err(|e| e.to_string())?;
     let path = shared.root.join(".state/state/service.json");
-    fs::create_dir_all(path.parent().unwrap()).map_err(|e| e.to_string())?;
-    fs::write(&path, &bytes).map_err(|e| e.to_string())?;
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        let _ = fs::set_permissions(&path, fs::Permissions::from_mode(0o600));
+    let directory = path.parent().ok_or("Invalid service record path")?;
+    fs::create_dir_all(directory).map_err(|e| e.to_string())?;
+    let temporary = directory.join(format!(
+        ".service-{}-{}.tmp",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|duration| duration.as_nanos())
+            .unwrap_or(0)
+    ));
+    let write_result = (|| {
+        let mut options = fs::OpenOptions::new();
+        options.write(true).create_new(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            options.mode(0o600);
+        }
+        let mut file = options.open(&temporary).map_err(|e| e.to_string())?;
+        file.write_all(&bytes).map_err(|e| e.to_string())?;
+        file.sync_all().map_err(|e| e.to_string())?;
+        if let Err(error) = fs::rename(&temporary, &path) {
+            if path.exists() {
+                fs::remove_file(&path).map_err(|e| e.to_string())?;
+                fs::rename(&temporary, &path).map_err(|e| e.to_string())?;
+            } else {
+                return Err(error.to_string());
+            }
+        }
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            fs::set_permissions(&path, fs::Permissions::from_mode(0o600))
+                .map_err(|e| e.to_string())?;
+        }
+        Ok(())
+    })();
+    if write_result.is_err() {
+        let _ = fs::remove_file(&temporary);
     }
+    write_result?;
     *shared.published.lock().unwrap() = Some(bytes);
     Ok(())
+}
+
+fn persist_settings(root: &Path, updates: &Value) -> Result<Value, String> {
+    let config = root.join(".state/config.json");
+    let _lock = RootFileLock::acquire(&config.with_file_name("config.json.lock"))
+        .map_err(|e| e.to_string())?;
+    write_settings(&config, updates).map_err(|e| e.to_string())
 }
 
 fn withdraw(shared: &Shared) {
@@ -371,32 +412,46 @@ fn handle_post(
                 }
             }
             "shutdown" => {
-                shared.stopping.store(true, Ordering::SeqCst);
                 respond_json(request, 200, json!({"status": "stopping"}), true);
+                shared.stopping.store(true, Ordering::SeqCst);
             }
             "provider_start" => {
-                let _ = write_settings(
-                    &shared.root.join(".state/config.json"),
-                    &json!({"auto_seed": true, "provider": true}),
-                );
-                shared.provider.store(true, Ordering::SeqCst);
-                let mut view = status_body(&shared);
-                view["provider"] = json!(true);
-                view["enabled"] = json!(true);
-                view["service_running"] = json!(true);
-                respond_json(request, 200, view, true);
+                match persist_settings(&shared.root, &json!({"auto_seed": true, "provider": true}))
+                {
+                    Ok(_) => {
+                        shared.provider.store(true, Ordering::SeqCst);
+                        let mut view = status_body(&shared);
+                        view["provider"] = json!(true);
+                        view["enabled"] = json!(true);
+                        view["service_running"] = json!(true);
+                        respond_json(request, 200, view, true);
+                    }
+                    Err(error) => {
+                        respond_json(request, 400, json!({"error": error}), true);
+                    }
+                }
             }
             "provider_stop" => {
-                shared.provider.store(false, Ordering::SeqCst);
-                let mut view = status_body(&shared);
-                view["provider"] = json!(false);
-                view["enabled"] = json!(false);
-                view["service_running"] = json!(true);
-                respond_json(request, 200, view, true);
+                match persist_settings(
+                    &shared.root,
+                    &json!({"auto_seed": false, "provider": false}),
+                ) {
+                    Ok(_) => {
+                        shared.provider.store(false, Ordering::SeqCst);
+                        let mut view = status_body(&shared);
+                        view["provider"] = json!(false);
+                        view["enabled"] = json!(false);
+                        view["service_running"] = json!(true);
+                        respond_json(request, 200, view, true);
+                    }
+                    Err(error) => {
+                        respond_json(request, 400, json!({"error": error}), true);
+                    }
+                }
             }
-            "settings" => match write_settings(&shared.root.join(".state/config.json"), &body) {
+            "settings" => match persist_settings(&shared.root, &body) {
                 Ok(settings) => respond_json(request, 200, json!({"settings": settings}), true),
-                Err(error) => respond_json(request, 400, json!({"error": error.to_string()}), true),
+                Err(error) => respond_json(request, 400, json!({"error": error}), true),
             },
             other => {
                 let capability = capability_for_action(other);
@@ -764,8 +819,27 @@ pub fn locate_frontend() -> PathBuf {
         .unwrap_or_else(|| PathBuf::from("frontend"))
 }
 
+pub fn service_root(root: &Path) -> Result<PathBuf, String> {
+    if root.is_absolute() {
+        return Ok(root.to_path_buf());
+    }
+    let cwd = std::env::current_dir().map_err(|e| e.to_string())?;
+    let joined = cwd.join(root);
+    let mut out = PathBuf::new();
+    for component in joined.components() {
+        match component {
+            std::path::Component::CurDir => {}
+            std::path::Component::ParentDir => {
+                out.pop();
+            }
+            other => out.push(other.as_os_str()),
+        }
+    }
+    Ok(out)
+}
+
 pub fn prepare_root(root: &Path) -> Result<PathBuf, String> {
-    let root = root.to_path_buf();
+    let root = service_root(root)?;
     fs::create_dir_all(root.join(".state/state")).map_err(|e| e.to_string())?;
     fs::create_dir_all(root.join(".state/logs")).map_err(|e| e.to_string())?;
     Ok(root)

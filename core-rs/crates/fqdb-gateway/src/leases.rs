@@ -26,6 +26,7 @@ struct Lease {
 pub struct GatewayLeases {
     tickets: HashMap<String, Lease>,
     browsers: HashMap<String, Instant>,
+    browser_order: Vec<String>,
 }
 
 impl GatewayLeases {
@@ -33,6 +34,7 @@ impl GatewayLeases {
         Self {
             tickets: HashMap::new(),
             browsers: HashMap::new(),
+            browser_order: Vec::new(),
         }
     }
 
@@ -64,13 +66,16 @@ impl GatewayLeases {
         }
         self.expire();
         if self.browsers.len() >= 256 {
-            if let Some(oldest) = self.browsers.keys().next().cloned() {
+            if let Some(oldest) = self.browser_order.first().cloned() {
                 self.browsers.remove(&oldest);
+                self.browser_order.remove(0);
             }
         }
         let cookie = token(32);
+        let digest = sha256_hex(&cookie);
         self.browsers
-            .insert(sha256_hex(&cookie), Instant::now() + SESSION_LIFETIME);
+            .insert(digest.clone(), Instant::now() + SESSION_LIFETIME);
+        self.browser_order.push(digest);
         Some(cookie)
     }
 
@@ -82,7 +87,7 @@ impl GatewayLeases {
         match self.browsers.get(&digest).copied() {
             Some(deadline) if Instant::now() < deadline => true,
             Some(_) => {
-                self.browsers.remove(&digest);
+                self.forget_browser(&digest);
                 false
             }
             None => false,
@@ -147,6 +152,13 @@ impl GatewayLeases {
         let now = Instant::now();
         self.tickets.retain(|_, lease| now < lease.deadline);
         self.browsers.retain(|_, deadline| now < *deadline);
+        self.browser_order
+            .retain(|digest| self.browsers.contains_key(digest));
+    }
+
+    fn forget_browser(&mut self, digest: &str) {
+        self.browsers.remove(digest);
+        self.browser_order.retain(|item| item != digest);
     }
 }
 
@@ -163,4 +175,24 @@ fn sha256_hex(value: &str) -> String {
         out.push_str(&format!("{byte:02x}"));
     }
     out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn session_cap_evicts_the_oldest_browser() {
+        let mut leases = GatewayLeases::new();
+        let mut cookies = Vec::new();
+        for _ in 0..256 {
+            let ticket = leases.open(true, 30);
+            cookies.push(leases.exchange(&ticket.session_id).expect("cookie"));
+        }
+        let extra = leases.open(true, 30);
+        let newest = leases.exchange(&extra.session_id).expect("cookie");
+        assert!(!leases.authenticated(&cookies[0]));
+        assert!(leases.authenticated(&cookies[1]));
+        assert!(leases.authenticated(&newest));
+    }
 }
