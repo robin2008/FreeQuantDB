@@ -31,6 +31,7 @@ struct Shared {
     leases: Mutex<GatewayLeases>,
     stopping: AtomicBool,
     provider: AtomicBool,
+    provider_gate: Mutex<()>,
     published: Mutex<Option<Vec<u8>>>,
     guard: Mutex<WorkerRoot>,
 }
@@ -54,9 +55,9 @@ pub fn run_service(config: GatewayConfig) -> Result<(), String> {
         .get("auto_seed")
         .and_then(Value::as_bool)
         .unwrap_or(true);
-    let listener_stopping = Arc::new(AtomicBool::new(false));
+    let intake = crate::intake::IntakeControl::new();
     let (server, port) =
-        crate::intake::start_public_listener(config.port, Arc::clone(&listener_stopping))?;
+        crate::intake::start_public_listener(config.port, &root, Arc::clone(&intake))?;
     let token = crate::leases_token();
     let shared = Arc::new(Shared {
         root: root.clone(),
@@ -66,12 +67,13 @@ pub fn run_service(config: GatewayConfig) -> Result<(), String> {
         leases: Mutex::new(GatewayLeases::new()),
         stopping: AtomicBool::new(false),
         provider: AtomicBool::new(auto_seed),
+        provider_gate: Mutex::new(()),
         published: Mutex::new(None),
         guard: Mutex::new(WorkerRoot::new(&root).map_err(|e| e.to_string())?),
     });
     publish(&shared, &token)?;
 
-    while !shared.stopping.load(Ordering::SeqCst) {
+    while !shared.stopping.load(Ordering::SeqCst) && !intake.fatal() {
         match server.recv_timeout(Duration::from_millis(200)) {
             Ok(Some(request)) => {
                 let shared = Arc::clone(&shared);
@@ -81,9 +83,15 @@ pub fn run_service(config: GatewayConfig) -> Result<(), String> {
             Err(_) => break,
         }
     }
-    listener_stopping.store(true, Ordering::SeqCst);
+    intake.begin_shutdown_flush();
+    intake.wait_for_shutdown_flush();
+    intake.stop_listener();
     withdraw(&shared);
-    Ok(())
+    if intake.fatal() {
+        Err("Public gateway listener failed".into())
+    } else {
+        Ok(())
+    }
 }
 
 fn publish(shared: &Shared, token: &str) -> Result<(), String> {
@@ -413,6 +421,7 @@ fn handle_post(
                 shared.stopping.store(true, Ordering::SeqCst);
             }
             "provider_start" => {
+                let _gate = shared.provider_gate.lock().unwrap();
                 match persist_settings(&shared.root, &json!({"auto_seed": true, "provider": true}))
                 {
                     Ok(_) => {
@@ -429,6 +438,7 @@ fn handle_post(
                 }
             }
             "provider_stop" => {
+                let _gate = shared.provider_gate.lock().unwrap();
                 match persist_settings(
                     &shared.root,
                     &json!({"auto_seed": false, "provider": false}),
