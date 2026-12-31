@@ -104,7 +104,8 @@ async fn run_service_async(config: GatewayConfig) -> Result<(), String> {
         shutdown,
     });
     publish(&shared, &token)?;
-    let _ = fqdb_catalog::adopt_root(&shared.root);
+    let adopt_root = shared.root.clone();
+    let _ = tokio::task::spawn_blocking(move || fqdb_catalog::adopt_root(&adopt_root)).await;
 
     let app = Router::new()
         .fallback(any(dispatch))
@@ -353,7 +354,7 @@ async fn dispatch(State(shared): State<Arc<Shared>>, request: Request<Body>) -> 
                 return json_response(422, json!({"detail": "Expected a JSON object"}), true);
             }
         };
-        return handle_post(shared, &path, payload, owner);
+        return handle_post(shared, &path, payload, owner).await;
     }
     json_response(404, json!({"detail": "Not Found"}), true)
 }
@@ -421,17 +422,17 @@ async fn handle_get(
     json_response(404, json!({"detail": "Not Found"}), true)
 }
 
-fn catalog_action(
-    _shared: &Shared,
-    action: impl FnOnce() -> Result<Value, fqdb_catalog::CatalogError>,
+async fn catalog_action(
+    action: impl FnOnce() -> Result<Value, fqdb_catalog::CatalogError> + Send + 'static,
 ) -> Response {
-    match action() {
-        Ok(value) => json_response(200, value, true),
-        Err(error) => json_response(400, json!({"error": error.to_string()}), true),
+    match tokio::task::spawn_blocking(action).await {
+        Ok(Ok(value)) => json_response(200, value, true),
+        Ok(Err(error)) => json_response(400, json!({"error": error.to_string()}), true),
+        Err(error) => json_response(500, json!({"error": error.to_string()}), true),
     }
 }
 
-fn handle_post(shared: Arc<Shared>, path: &str, body: Value, owner: bool) -> Response {
+async fn handle_post(shared: Arc<Shared>, path: &str, body: Value, owner: bool) -> Response {
     if let Some(name) = path.strip_prefix("/api/action/") {
         return match name {
             "gateway_open" => {
@@ -521,55 +522,73 @@ fn handle_post(shared: Arc<Shared>, path: &str, body: Value, owner: bool) -> Res
                 Err(error) => json_response(400, json!({"error": error}), true),
             },
             "catalog_source_save" => {
-                catalog_action(&shared, || fqdb_catalog::save_source(&shared.root, &body))
+                let root = shared.root.clone();
+                catalog_action(move || fqdb_catalog::save_source(&root, &body)).await
             }
-            "catalog_source_test" => catalog_action(&shared, || {
-                let source = body.get("source").and_then(Value::as_str).unwrap_or("");
-                let base = fqdb_catalog::handle("catalog.location", &json!({"source": source}))
-                    .unwrap_or_else(|| {
-                        Err(fqdb_catalog::CatalogError::new("Invalid catalog source"))
-                    })?;
-                fqdb_catalog::handle(
-                    "catalog.test_mirror",
-                    &json!({"root": shared.root, "base": base, "source": source}),
-                )
-                .unwrap()
-                .map(|value| value.get("value").cloned().unwrap_or(value))
-            }),
-            "catalog_refresh" | "source" => catalog_action(&shared, || {
-                let result = fqdb_catalog::handle(
-                    "catalog.refresh",
-                    &json!({
-                        "root": shared.root,
-                        "source": body.get("source"),
-                        "default_source": std::env::var("FQDB_DEFAULT_CATALOG_SOURCE").unwrap_or_default(),
-                    }),
-                )
-                .unwrap()?;
-                Ok(result.get("value").cloned().unwrap_or(result))
-            }),
-            "catalog_import" => catalog_action(&shared, || {
-                let result = fqdb_catalog::handle(
-                    "catalog.import_files",
-                    &json!({
-                        "root": shared.root,
-                        "source": body.get("source"),
-                        "relative": body.get("relative"),
-                        "primary": "",
-                    }),
-                )
-                .unwrap()?;
-                Ok(result.get("value").cloned().unwrap_or(result))
-            }),
-            "catalog_scan" => catalog_action(&shared, || {
-                let result = fqdb_catalog::handle(
-                    "catalog.scan_files",
-                    &json!({"root": shared.root, "readonly": false}),
-                )
-                .unwrap()?;
-                let _ = fqdb_catalog::adopt_root(&shared.root);
-                Ok(result.get("value").cloned().unwrap_or(result))
-            }),
+            "catalog_source_test" => {
+                let root = shared.root.clone();
+                catalog_action(move || {
+                    let source = body.get("source").and_then(Value::as_str).unwrap_or("");
+                    let base = fqdb_catalog::handle("catalog.location", &json!({"source": source}))
+                        .unwrap_or_else(|| {
+                            Err(fqdb_catalog::CatalogError::new("Invalid catalog source"))
+                        })?;
+                    fqdb_catalog::handle(
+                        "catalog.test_mirror",
+                        &json!({"root": root, "base": base, "source": source}),
+                    )
+                    .unwrap()
+                    .map(|value| value.get("value").cloned().unwrap_or(value))
+                })
+                .await
+            }
+            "catalog_refresh" | "source" => {
+                let root = shared.root.clone();
+                catalog_action(move || {
+                    let result = fqdb_catalog::handle(
+                        "catalog.refresh",
+                        &json!({
+                            "root": root,
+                            "source": body.get("source"),
+                            "default_source": std::env::var("FQDB_DEFAULT_CATALOG_SOURCE").unwrap_or_default(),
+                        }),
+                    )
+                    .unwrap()?;
+                    Ok(result.get("value").cloned().unwrap_or(result))
+                })
+                .await
+            }
+            "catalog_import" => {
+                let root = shared.root.clone();
+                catalog_action(move || {
+                    let result = fqdb_catalog::handle(
+                        "catalog.import_files",
+                        &json!({
+                            "root": root,
+                            "source": body.get("source"),
+                            "relative": body.get("relative"),
+                            "primary": "",
+                        }),
+                    )
+                    .unwrap()?;
+                    Ok(result.get("value").cloned().unwrap_or(result))
+                })
+                .await
+            }
+            "catalog_scan" => {
+                let root = shared.root.clone();
+                let deep = body.get("deep").cloned().unwrap_or(json!(false));
+                catalog_action(move || {
+                    let result = fqdb_catalog::handle(
+                        "catalog.scan_files",
+                        &json!({"root": root, "readonly": false, "deep": deep}),
+                    )
+                    .unwrap()?;
+                    fqdb_catalog::adopt_root(&root)?;
+                    Ok(result.get("value").cloned().unwrap_or(result))
+                })
+                .await
+            }
             other => {
                 let capability = capability_for_action(other);
                 json_response(

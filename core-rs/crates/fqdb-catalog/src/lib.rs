@@ -136,7 +136,7 @@ fn package_decisions(args: &Map<String, Value>) -> Vec<Value> {
                         .unwrap_or(false);
                     match manifest::parse_package(path, item.get("payload"), strict, required) {
                         Ok(result) => json!({"result": result}),
-                        Err(error) => json!({"error": error.0}),
+                        Err(error) => json!({"error": error.to_string()}),
                     }
                 })
                 .collect()
@@ -156,7 +156,11 @@ fn read_index(args: &Map<String, Value>) -> Result<Value, CatalogError> {
             "{}/index.json",
             manifest::validate_scope(Some(&json!(scope)))?
         );
-        let row = files::raw_index(root, &path)?;
+        let row = match files::raw_index(root, &path) {
+            Ok(row) => row,
+            Err(error) if error.is_missing() => return Ok(Value::Null),
+            Err(error) => return Err(error),
+        };
         let labeled =
             files::label_rows(root, vec![row], args.get("primary").and_then(Value::as_str))?;
         Ok(labeled.into_iter().next().unwrap_or(Value::Null))
@@ -207,7 +211,12 @@ fn read_source(args: &Map<String, Value>) -> Result<Value, CatalogError> {
 }
 
 fn read_scope(args: &Map<String, Value>) -> Result<Value, CatalogError> {
-    read_index(args)
+    let value = read_index(args)?;
+    if value.get("value").is_some_and(Value::is_null) {
+        let scope = args.get("scope").and_then(Value::as_str).unwrap_or("");
+        return Err(CatalogError::new(format!("数据集目录中没有 {scope}")));
+    }
+    Ok(value)
 }
 
 fn read_component(args: &Map<String, Value>) -> Result<Value, CatalogError> {
@@ -225,28 +234,41 @@ fn read_range(args: &Map<String, Value>) -> Result<Value, CatalogError> {
     let root = root_of(args);
     let scope = args.get("scope").and_then(Value::as_str).unwrap_or("");
     scan::read_stable(root, || {
-        let index = files::raw_index(root, &format!("{scope}/index.json"))
-            .ok()
-            .and_then(|row| {
-                files::label_rows(root, vec![row], args.get("primary").and_then(Value::as_str))
-                    .ok()
-                    .and_then(|rows| rows.into_iter().next())
-            });
+        let index = match files::raw_index(root, &format!("{scope}/index.json")) {
+            Ok(row) => {
+                files::label_rows(root, vec![row], args.get("primary").and_then(Value::as_str))?
+                    .into_iter()
+                    .next()
+            }
+            Err(error) if error.is_missing() => None,
+            Err(error) => return Err(error),
+        };
         let mut packages = Vec::new();
-        let mut latest = None;
+        let mut latest = index.as_ref().and_then(declared_latest);
         if index.is_some() {
             let mut indexes = Vec::new();
             let mut paths = Vec::new();
             scan::discover(root, Some(scope), &mut indexes, &mut paths)?;
             paths.sort();
+            let start = args.get("start").and_then(Value::as_str);
+            let end = args.get("end").and_then(Value::as_str);
             for path in paths {
-                if let Ok(row) = files::package_file(root, &path) {
-                    if let Some(days) = row.get("daily_rows").and_then(Value::as_object) {
-                        if let Some(day) = days.keys().max() {
-                            latest = Some(day.clone());
+                match files::package_file(root, &path) {
+                    Ok(row) => {
+                        if let Some(days) = row.get("daily_rows").and_then(Value::as_object) {
+                            if let Some(day) = days.keys().max() {
+                                latest = Some(match latest {
+                                    Some(current) if current.as_str() >= day.as_str() => current,
+                                    _ => day.clone(),
+                                });
+                            }
+                        }
+                        if period_overlaps(&row, start, end) {
+                            packages.push(Value::Object(row));
                         }
                     }
-                    packages.push(Value::Object(row));
+                    Err(error) if error.is_missing() => {}
+                    Err(error) => return Err(error),
                 }
             }
         }
@@ -285,8 +307,50 @@ fn refresh(args: &Map<String, Value>) -> Result<Value, CatalogError> {
     );
     sync_args.insert("base".into(), json!(canonical));
     let result = sync::sync_mirror(&sync_args)?;
-    let _ = adopt::adopt_all(root);
+    adopt::adopt_all(root).map_err(|error| {
+        CatalogError::new(format!(
+            "Catalog synchronization committed, but local adoption failed: {error}"
+        ))
+    })?;
     Ok(result)
+}
+
+fn declared_latest(index: &Value) -> Option<String> {
+    if let Some(end) = index
+        .get("provided_range")
+        .and_then(|range| range.get("end_date"))
+        .and_then(Value::as_str)
+    {
+        return Some(end.to_string());
+    }
+    index
+        .get("period_states")
+        .and_then(Value::as_object)
+        .and_then(|states| {
+            states
+                .keys()
+                .filter_map(|key| manifest::bounds_str(key).ok())
+                .map(|period| period.end.to_string())
+                .max()
+        })
+}
+
+fn period_overlaps(row: &Map<String, Value>, start: Option<&str>, end: Option<&str>) -> bool {
+    let period = row.get("period").and_then(Value::as_str).unwrap_or("");
+    let Ok(bounds) = manifest::bounds_str(period) else {
+        return false;
+    };
+    if let Some(start) = start {
+        if bounds.end.to_string().as_str() < start {
+            return false;
+        }
+    }
+    if let Some(end) = end {
+        if bounds.start.to_string().as_str() > end {
+            return false;
+        }
+    }
+    true
 }
 
 pub fn save_source(root: &Path, body: &Value) -> Result<Value, CatalogError> {
@@ -354,20 +418,18 @@ fn read_public_config(args: &Map<String, Value>) -> Result<Value, CatalogError> 
             .map(std::fs::read)
             .unwrap_or_else(|| Err(std::io::Error::from(std::io::ErrorKind::NotFound)))
     })?;
-    let value: Value =
-        serde_json::from_slice(&bytes).map_err(|error| CatalogError::new(error.to_string()))?;
+    let value: Value = serde_json::from_slice(&bytes).map_err(CatalogError::new)?;
     Ok(value)
 }
 
 fn inventory_active(args: &Map<String, Value>) -> Result<Value, CatalogError> {
     let path = args.get("path").and_then(Value::as_str).unwrap_or("");
-    let connection =
-        rusqlite::Connection::open(path).map_err(|error| CatalogError::new(error.to_string()))?;
+    let connection = rusqlite::Connection::open(path).map_err(CatalogError::new)?;
     let mut statement = connection
         .prepare(
             "SELECT scope, day, hash, verified_at, mtime_ns, size FROM active ORDER BY scope, day",
         )
-        .map_err(|error| CatalogError::new(error.to_string()))?;
+        .map_err(CatalogError::new)?;
     let rows = statement
         .query_map([], |row| {
             Ok(json!({
@@ -379,10 +441,10 @@ fn inventory_active(args: &Map<String, Value>) -> Result<Value, CatalogError> {
                 "size": row.get::<_, Option<i64>>(5)?,
             }))
         })
-        .map_err(|error| CatalogError::new(error.to_string()))?;
+        .map_err(CatalogError::new)?;
     let mut out = Vec::new();
     for row in rows {
-        out.push(row.map_err(|error| CatalogError::new(error.to_string()))?);
+        out.push(row.map_err(CatalogError::new)?);
     }
     Ok(Value::Array(out))
 }

@@ -7,7 +7,7 @@ use fqdb_store::{write_atomic, RootFileLock};
 use serde_json::{json, Map, Value};
 
 use crate::error::{fail, Result};
-use crate::json::decode_object;
+use crate::json::decode_journal;
 use crate::paths::checked;
 
 pub struct CatalogLock {
@@ -29,16 +29,16 @@ pub fn recover(root: &Path) -> Result<()> {
     if !journal.exists() {
         return Ok(());
     }
-    let body = decode_object(&fs::read(&journal)?)?;
+    let body = decode_journal(&fs::read(&journal)?)?;
     if let Some(Value::Object(files)) = body.get("files") {
         for (name, value) in files {
             let target = checked(root, &format!("catalog/{name}"))?;
             if value.is_null() {
-                let _ = fs::remove_file(&target);
+                remove_file(&target)?;
             } else if let Some(text) = value.as_str() {
                 let bytes = base64::engine::general_purpose::STANDARD
                     .decode(text)
-                    .map_err(|error| crate::error::CatalogError::new(error.to_string()))?;
+                    .map_err(crate::error::CatalogError::new)?;
                 if let Some(parent) = target.parent() {
                     fs::create_dir_all(parent)?;
                 }
@@ -52,11 +52,11 @@ pub fn recover(root: &Path) -> Result<()> {
             Some(Value::String(text)) => {
                 let bytes = base64::engine::general_purpose::STANDARD
                     .decode(text)
-                    .map_err(|error| crate::error::CatalogError::new(error.to_string()))?;
+                    .map_err(crate::error::CatalogError::new)?;
                 write_atomic(&sync, &bytes, false)?;
             }
             _ => {
-                let _ = fs::remove_file(sync);
+                remove_file(&sync)?;
             }
         }
     }
@@ -114,7 +114,7 @@ pub fn apply(
                     write_atomic(&target, payload, false)?;
                 }
                 None => {
-                    let _ = fs::remove_file(target);
+                    remove_file(&target)?;
                 }
             }
         }
@@ -132,4 +132,12 @@ pub fn apply(
         let _ = recover(root);
     }
     commit
+}
+
+fn remove_file(path: &Path) -> Result<()> {
+    match fs::remove_file(path) {
+        Ok(()) => Ok(()),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(error) => Err(error.into()),
+    }
 }

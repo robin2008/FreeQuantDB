@@ -24,10 +24,10 @@ pub fn root(value: &str) -> Result<String> {
             .split_once("://")
             .map(|(_, rest)| rest)
             .unwrap_or("");
-        if rest.contains('@') {
+        let host = rest.split('/').next().unwrap_or("");
+        if host.contains('@') {
             return fail("Catalog mirror requires a host and cannot embed credentials");
         }
-        let host = rest.split('/').next().unwrap_or("");
         if host.is_empty() {
             return fail("Catalog mirror requires a host and cannot embed credentials");
         }

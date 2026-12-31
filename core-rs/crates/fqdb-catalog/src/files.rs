@@ -13,19 +13,26 @@ pub const CHANGING: &str = "磁力目录正在更新，请稍后刷新。";
 
 pub fn read_json(root: &Path, relative: &str) -> Result<Map<String, Value>> {
     let path = checked(root, relative)?;
-    let bytes = fs::read(&path)?;
+    let bytes = read_bounded(&path)?;
+    decode_object(&bytes)
+}
+
+fn read_bounded(path: &Path) -> Result<Vec<u8>> {
+    use std::io::Read;
+    let file = fs::File::open(path)?;
+    let mut bytes = Vec::new();
+    file.take((MAX_CATALOG + 1) as u64)
+        .read_to_end(&mut bytes)?;
     if bytes.len() > MAX_CATALOG {
         return fail("Catalog descriptor exceeds the supported size");
     }
-    decode_object(&bytes)
+    Ok(bytes)
 }
 
 pub fn optional_json(root: &Path, relative: &str) -> Result<Option<Map<String, Value>>> {
     match read_json(root, relative) {
         Ok(value) => Ok(Some(value)),
-        Err(error) if error.0.contains("No such file") || error.0.contains("os error 2") => {
-            Ok(None)
-        }
+        Err(error) if error.is_missing() => Ok(None),
         Err(error) => Err(error),
     }
 }
@@ -83,6 +90,13 @@ pub fn label_rows(
             let normalized = stored_labels(seen);
             if !normalized.is_empty() {
                 labels.insert(path.to_string(), normalized);
+            } else if primary.is_some_and(|source| {
+                record
+                    .and_then(|item| item.get("source"))
+                    .and_then(Value::as_str)
+                    == Some(source)
+            }) {
+                locals.push(row.clone());
             }
         } else if record.and_then(|item| item.get("source")).is_none()
             || primary.is_some_and(|source| {
@@ -145,15 +159,10 @@ fn stored_labels(seen: &Map<String, Value>) -> Map<String, Value> {
 
 pub fn digest_path(root: &Path, relative: &str) -> Result<Option<String>> {
     let path = checked(root, relative)?;
-    match fs::read(&path) {
-        Ok(bytes) => {
-            if bytes.len() > MAX_CATALOG {
-                return fail("Catalog descriptor exceeds the supported size");
-            }
-            Ok(Some(sha256_hex(&bytes)))
-        }
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
-        Err(error) => Err(error.into()),
+    match read_bounded(&path) {
+        Ok(bytes) => Ok(Some(sha256_hex(&bytes))),
+        Err(error) if error.is_missing() => Ok(None),
+        Err(error) => Err(error),
     }
 }
 

@@ -23,10 +23,12 @@ pub fn scan(args: &Map<String, Value>) -> Result<Value> {
         let _lock = transaction::lock(root)?;
         return scan_inner(root, args);
     }
-    if files::journal_present(root) {
+    let before = catalog_stamp(root)?;
+    let value = scan_inner(root, args)?;
+    if catalog_stamp(root)? != before {
         return fail(CHANGING);
     }
-    scan_inner(root, args)
+    Ok(value)
 }
 
 fn scan_inner(root: &Path, args: &Map<String, Value>) -> Result<Value> {
@@ -41,6 +43,11 @@ fn scan_inner(root: &Path, args: &Map<String, Value>) -> Result<Value> {
     };
     let file_stat = args
         .get("include_file_stat")
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
+    let deep = args.get("deep").and_then(Value::as_bool).unwrap_or(false);
+    let readonly = args
+        .get("readonly")
         .and_then(Value::as_bool)
         .unwrap_or(false);
     let mut indexes = Vec::new();
@@ -63,7 +70,7 @@ fn scan_inner(root: &Path, args: &Map<String, Value>) -> Result<Value> {
         }
         match files::raw_index(root, name) {
             Ok(row) => rows.push(row),
-            Err(error) => issues.push(issue(name, "dataset_descriptor", &error.0)),
+            Err(error) => issues.push(issue(name, "dataset_descriptor", &error)),
         }
     }
     let datasets = files::label_rows(root, rows, args.get("primary").and_then(Value::as_str))?;
@@ -72,7 +79,7 @@ fn scan_inner(root: &Path, args: &Map<String, Value>) -> Result<Value> {
     for name in &packages {
         match manifest::scope_of_package(name) {
             Ok(owner) => groups.entry(owner).or_default().push(name.clone()),
-            Err(error) => issues.push(issue(name, "package_descriptor", &error.0)),
+            Err(error) => issues.push(issue(name, "package_descriptor", &error)),
         }
     }
     let mut inspected = Vec::new();
@@ -82,17 +89,24 @@ fn scan_inner(root: &Path, args: &Map<String, Value>) -> Result<Value> {
             match files::package_file(root, &name) {
                 Ok(descriptor) => {
                     let dataset_map = dataset.as_object().cloned().unwrap_or_default();
-                    match inspect_package(root, &dataset_map, &descriptor, file_stat) {
+                    match inspect_package(
+                        root,
+                        &dataset_map,
+                        &descriptor,
+                        file_stat,
+                        deep,
+                        readonly,
+                    ) {
                         Ok(row) => {
                             if let Some(Value::Array(found)) = row.get("issues") {
                                 issues.extend(found.iter().cloned());
                             }
                             inspected.push(Value::Object(row));
                         }
-                        Err(error) => issues.push(issue(&name, "package_descriptor", &error.0)),
+                        Err(error) => issues.push(issue(&name, "package_descriptor", &error)),
                     }
                 }
-                Err(error) => issues.push(issue(&name, "package_descriptor", &error.0)),
+                Err(error) => issues.push(issue(&name, "package_descriptor", &error)),
             }
         }
     }
@@ -120,15 +134,14 @@ pub fn discover(
     while let Some(dir) = pending.pop() {
         let entries = match fs::read_dir(&dir) {
             Ok(entries) => entries,
-            Err(_) => continue,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => continue,
+            Err(error) => return Err(error.into()),
         };
-        for entry in entries.flatten() {
+        for entry in entries {
+            let entry = entry?;
             let path = entry.path();
             let name = entry.file_name().to_string_lossy().into_owned();
-            let meta = match fs::symlink_metadata(&path) {
-                Ok(meta) => meta,
-                Err(_) => continue,
-            };
+            let meta = fs::symlink_metadata(&path)?;
             let relative = path
                 .strip_prefix(&catalog)
                 .unwrap_or(&path)
@@ -139,7 +152,7 @@ pub fn discover(
             }
             if name == "index.json" {
                 indexes.push(relative);
-            } else if name.ends_with(".parquet.json") {
+            } else if name.ends_with(".parquet.json") && package_owned_by(root, scope, &relative) {
                 packages.push(relative);
             }
         }
@@ -147,17 +160,72 @@ pub fn discover(
     Ok(())
 }
 
-fn issue(path: &str, kind: &str, message: &str) -> Value {
+fn package_owned_by(root: &Path, scope: Option<&str>, relative: &str) -> bool {
+    let Ok(owner) = manifest::scope_of_package(relative) else {
+        return true;
+    };
+    let Some(scope) = scope else {
+        return true;
+    };
+    if owner != scope {
+        return false;
+    }
+    let tail = relative
+        .strip_prefix(&format!("{scope}/"))
+        .unwrap_or(relative);
+    let mut prefix = scope.to_string();
+    for part in tail
+        .split('/')
+        .rev()
+        .skip(1)
+        .collect::<Vec<_>>()
+        .into_iter()
+        .rev()
+    {
+        prefix.push('/');
+        prefix.push_str(part);
+        if root
+            .join("catalog")
+            .join(&prefix)
+            .join("index.json")
+            .is_file()
+        {
+            return false;
+        }
+    }
+    true
+}
+
+fn issue(path: &str, kind: &str, message: impl std::fmt::Display) -> Value {
+    let message = message.to_string();
     json!({"path": path, "kind": kind, "error": message, "message": message})
 }
 
 pub fn read_stable(root: &Path, read: impl FnOnce() -> Result<Value>) -> Result<Value> {
-    if files::journal_present(root) {
-        return fail(CHANGING);
-    }
+    let before = catalog_stamp(root)?;
     let value = read()?;
-    if files::journal_present(root) {
+    if catalog_stamp(root)? != before {
         return fail(CHANGING);
     }
     Ok(json!({"value": value}))
+}
+
+fn catalog_stamp(root: &Path) -> Result<Option<(u64, i64)>> {
+    if files::journal_present(root) {
+        return fail(CHANGING);
+    }
+    let state = root.join(".state/catalog");
+    match fs::symlink_metadata(&state) {
+        Ok(meta) => {
+            let mtime = meta
+                .modified()
+                .ok()
+                .and_then(|time| time.duration_since(std::time::UNIX_EPOCH).ok())
+                .map(|duration| duration.as_nanos() as i64)
+                .unwrap_or(0);
+            Ok(Some((meta.len(), mtime)))
+        }
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(error) => Err(error.into()),
+    }
 }

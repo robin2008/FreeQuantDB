@@ -171,8 +171,25 @@ fn catalog_v6_protocol_matches_java_cases() {
 }
 
 fn fqdb_catalog_declared(states: &Map<String, Value>, day: &str) -> bool {
-    let key = day.replace('-', "");
-    states.contains_key(&key) || states.contains_key(&key[..6]) || states.contains_key(&key[..4])
+    // Protocol coverage for declared empty days is asserted through dataset validation.
+    let payload = json!({
+        "schema_version": 6,
+        "name": "Synthetic",
+        "fields": ["close"],
+        "period_states": states,
+    });
+    handle(
+        "manifest.dataset",
+        &json!({"path": "demo/table/index.json", "payload": payload}),
+    )
+    .unwrap()
+    .is_ok()
+        && {
+            let key = day.replace('-', "");
+            states.contains_key(&key)
+                || states.contains_key(&key[..6])
+                || states.contains_key(&key[..4])
+        }
 }
 
 fn fqdb_catalog_empty(states: &Map<String, Value>, first: &str, last: &str) -> Vec<String> {

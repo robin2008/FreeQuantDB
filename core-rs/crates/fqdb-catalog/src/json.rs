@@ -84,8 +84,24 @@ impl<'de> Visitor<'de> for UniqueVisitor {
 }
 
 pub fn decode_object(bytes: &[u8]) -> Result<Map<String, Value>> {
-    if bytes.len() > MAX_CATALOG {
-        return fail("Missing or oversized catalog descriptor");
+    decode_limited(
+        bytes,
+        MAX_CATALOG,
+        "Missing or oversized catalog descriptor",
+    )
+}
+
+pub fn decode_journal(bytes: &[u8]) -> Result<Map<String, Value>> {
+    decode_limited(
+        bytes,
+        MAX_CATALOG * 16,
+        "Missing or oversized catalog journal",
+    )
+}
+
+fn decode_limited(bytes: &[u8], limit: usize, oversized: &str) -> Result<Map<String, Value>> {
+    if bytes.len() > limit {
+        return fail(oversized);
     }
     let mut deserializer = serde_json::Deserializer::from_slice(bytes);
     let Unique(value) = Unique::deserialize(&mut deserializer).map_err(|error| {
@@ -98,7 +114,7 @@ pub fn decode_object(bytes: &[u8]) -> Result<Map<String, Value>> {
     })?;
     deserializer
         .end()
-        .map_err(|error| crate::error::CatalogError::new(error.to_string()))?;
+        .map_err(crate::error::CatalogError::new)?;
     match value {
         Value::Object(map) => Ok(map),
         _ => fail("JSON must contain an object"),

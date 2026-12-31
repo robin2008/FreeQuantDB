@@ -1,6 +1,6 @@
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 
-use chrono::{Datelike, LocalResult, NaiveDate, TimeZone, Utc};
+use chrono::{Datelike, NaiveDate};
 use serde_json::{json, Map, Value};
 
 use crate::error::{fail, Result};
@@ -158,14 +158,10 @@ pub fn parse_date(value: Option<&Value>) -> Option<NaiveDate> {
 
 fn integer(value: Option<&Value>) -> Option<i128> {
     match value? {
-        Value::Number(number) => number.as_i64().map(i128::from).or_else(|| {
-            number.as_u64().map(i128::from).or_else(|| {
-                number
-                    .as_f64()
-                    .filter(|v| v.fract() == 0.0)
-                    .map(|v| v as i128)
-            })
-        }),
+        Value::Number(number) => number
+            .as_i64()
+            .map(i128::from)
+            .or_else(|| number.as_u64().map(i128::from)),
         _ => None,
     }
 }
@@ -288,7 +284,7 @@ pub fn dataset(path: &str, payload: Option<&Value>) -> Result<Map<String, Value>
         let Some(name) = zone.as_str().filter(|name| !name.trim().is_empty()) else {
             return fail("Dataset archive_timezone must be a valid IANA timezone");
         };
-        if name.parse::<chrono_tz_check::Tz>().is_err() && !known_zone(name) {
+        if name.parse::<chrono_tz::Tz>().is_err() {
             return fail("Dataset archive_timezone must be a valid IANA timezone");
         }
     }
@@ -315,26 +311,6 @@ pub fn dataset(path: &str, payload: Option<&Value>) -> Result<Map<String, Value>
     id.insert("scope".into(), json!(scope));
     id.insert("path".into(), json!(path));
     Ok(id)
-}
-
-fn known_zone(name: &str) -> bool {
-    // Accept common IANA names without adding a timezone database crate.
-    name == "UTC"
-        || name == "Asia/Shanghai"
-        || name.contains('/')
-            && name
-                .chars()
-                .all(|ch| ch.is_ascii_alphanumeric() || matches!(ch, '/' | '_' | '-' | '+'))
-}
-
-mod chrono_tz_check {
-    pub struct Tz;
-    impl std::str::FromStr for Tz {
-        type Err = ();
-        fn from_str(_: &str) -> Result<Self, Self::Err> {
-            Err(())
-        }
-    }
 }
 
 pub fn validate_period_states(states: &Map<String, Value>) -> Result<Vec<Period>> {
@@ -625,7 +601,7 @@ pub fn parse_package(
     if data.contains_key("magnet") || required {
         match magnet::parse(data.get("magnet")) {
             Ok((_, identity)) => hash = Some(identity),
-            Err(failure) => error = Some(failure.0),
+            Err(failure) => error = Some(failure.to_string()),
         }
     }
     if let Some(message) = &error {
@@ -638,6 +614,18 @@ pub fn parse_package(
             return fail("Rollup package requires a target SHA-256 and magnet");
         }
         rollup(&period, data.get("rollup"))?;
+        if let Some(Value::Array(parts)) =
+            data.get("rollup").and_then(|recipe| recipe.get("inputs"))
+        {
+            for part in parts {
+                let info = part.get("info_hash").and_then(Value::as_str).unwrap_or("");
+                if hash.as_deref() == Some(info) {
+                    return fail(
+                        "Rollup input conflicts with the advertised parent coverage or identity",
+                    );
+                }
+            }
+        }
     }
     let file = format!("data/{}", &path[..path.len() - 5]);
     let mut result = Map::new();
@@ -761,8 +749,12 @@ pub fn rollup(parent: &str, recipe: Option<&Value>) -> Result<()> {
         let info = part.get("info_hash").and_then(Value::as_str).unwrap_or("");
         if sha.len() != 64
             || info.len() != 40
-            || !sha.chars().all(|ch| ch.is_ascii_hexdigit())
-            || !info.chars().all(|ch| ch.is_ascii_hexdigit())
+            || !sha
+                .bytes()
+                .all(|ch| ch.is_ascii_digit() || (b'a'..=b'f').contains(&ch))
+            || !info
+                .bytes()
+                .all(|ch| ch.is_ascii_digit() || (b'a'..=b'f').contains(&ch))
             || !ids.insert(info.to_string())
         {
             return fail("Invalid or duplicate rollup input identity");
@@ -789,8 +781,56 @@ pub fn identity_tuple(path: &str) -> Result<Value> {
     ]))
 }
 
-#[allow(dead_code)]
-fn _keep_time() {
-    let _ = Utc.timestamp_opt(0, 0);
-    let _ = LocalResult::None::<()>;
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn production_empty_day_helpers_match_protocol_cases() {
+        let mut states = Map::new();
+        states.insert("2023".into(), json!(0));
+        states.insert("202402".into(), json!(0));
+        states.insert("20240302".into(), json!(0));
+        assert!(declared_empty(&states, "2023-11-12"));
+        let days = empty_days(&states, "2024-02-28", "2024-03-02").unwrap();
+        assert_eq!(
+            days.into_iter().collect::<Vec<_>>(),
+            vec!["2024-02-28", "2024-02-29", "2024-03-02"]
+        );
+    }
+
+    #[test]
+    fn production_compressor_emits_maximal_periods() {
+        let mut dates = Vec::new();
+        let mut day = NaiveDate::from_ymd_opt(2024, 1, 1).unwrap();
+        let end = NaiveDate::from_ymd_opt(2024, 12, 31).unwrap();
+        while day <= end {
+            dates.push(day);
+            day = day.succ_opt().unwrap();
+        }
+        let compressed = compress_zero_dates(&dates);
+        assert_eq!(compressed.get("2024"), Some(&0));
+        assert_eq!(compressed.len(), 1);
+    }
+
+    #[test]
+    fn integer_fields_reject_floats_and_timezones_use_the_database() {
+        assert!(integer(Some(&json!(6.0))).is_none());
+        assert_eq!(integer(Some(&json!(6))), Some(6));
+        let invalid_zone = json!({
+            "schema_version": 6,
+            "name": "Synthetic",
+            "fields": ["close"],
+            "archive_timezone": "Mars/Olympus"
+        });
+        assert!(dataset("demo/table/index.json", Some(&invalid_zone)).is_err());
+        let gmt = json!({
+            "schema_version": 6,
+            "name": "Synthetic",
+            "fields": ["close"],
+            "archive_timezone": "GMT"
+        });
+        assert!(dataset("demo/table/index.json", Some(&gmt)).is_ok());
+    }
 }

@@ -14,7 +14,7 @@ fqdb-catalog = { path = "crates/fqdb-catalog" }
 fqdb-gateway = { path = "crates/fqdb-gateway" }
 chrono = { version = "0.4", default-features = false, features = ["clock", "std"] }
 ureq = { version = "2", default-features = false, features = ["tls"] }
-parquet = { version = "54", default-features = false, features = ["snap"] }
+parquet = { version = "54", default-features = false, features = ["snap", "zstd"] }
 zip = { version = "=0.6.6", default-features = false, features = ["deflate"] }
 base64 = "0.22"
 getrandom = "0.2"

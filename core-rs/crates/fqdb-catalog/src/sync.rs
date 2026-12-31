@@ -1,4 +1,4 @@
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::fs;
 use std::io::Read;
 use std::path::{Path, PathBuf};
@@ -43,7 +43,10 @@ pub fn sync_mirror(args: &Map<String, Value>) -> Result<Value> {
         .and_then(Value::as_str)
         .map(location::root)
         .transpose()?
-        .unwrap_or_else(location::default_source);
+        .unwrap_or_else(|| {
+            location::root(&location::default_source())
+                .unwrap_or_else(|_| location::default_source())
+        });
     let base = args
         .get("base")
         .and_then(Value::as_str)
@@ -95,9 +98,9 @@ fn fetch_index(root: &Path, source: &str, args: &Map<String, Value>) -> Result<S
             .read("index.json", false)?
             .ok_or_else(|| CatalogError::new("Cannot read catalog object index.json"))?;
         let root_index = decode_object(&manifest)
-            .map_err(|error| CatalogError::new(format!("Catalog index: {}", error.0)))?;
+            .map_err(|error| CatalogError::new(format!("Catalog index: {}", error)))?;
         manifest::root(Some(&Value::Object(root_index.clone())))
-            .map_err(|error| CatalogError::new(format!("Catalog index: {}", error.0)))?;
+            .map_err(|error| CatalogError::new(format!("Catalog index: {}", error)))?;
         Ok(Snapshot {
             datasets: string_list(&root_index, "datasets").len(),
             packages: string_list(&root_index, "packages").len(),
@@ -108,7 +111,7 @@ fn fetch_index(root: &Path, source: &str, args: &Map<String, Value>) -> Result<S
     let reader = Reader::open(root, source, false)?;
     match read(&reader) {
         Ok(snapshot) => Ok(snapshot),
-        Err(error) if error.0.contains("connection") || error.0.contains("Connection") => {
+        Err(error) if error.is_transport() => {
             let archive = args
                 .get("archive")
                 .and_then(Value::as_str)
@@ -126,7 +129,10 @@ fn fetch_index(root: &Path, source: &str, args: &Map<String, Value>) -> Result<S
                 return Err(error);
             };
             let bytes = http_get(&url, None)?.0;
-            read(&Reader::Archive { bytes, prefix })
+            read(&Reader::Archive {
+                files: archive_index(&bytes)?,
+                prefix,
+            })
         }
         Err(error) => Err(error),
     }
@@ -141,11 +147,7 @@ fn fetch(
 ) -> Result<Snapshot> {
     match fetch_once(root, source, cache, false, primary) {
         Ok(snapshot) => Ok(snapshot),
-        Err(error)
-            if error.0.contains("connection")
-                || error.0.contains("timed out")
-                || error.0.contains("Connection") =>
-        {
+        Err(error) if error.is_transport() => {
             let archive = args
                 .get("archive")
                 .and_then(Value::as_str)
@@ -166,7 +168,7 @@ fn fetch(
                 Ok(snapshot) => Ok(snapshot),
                 Err(fallback) => fail(format!(
                     "{}. GitHub archive fallback failed: {}",
-                    error.0, fallback.0
+                    error, fallback
                 )),
             }
         }
@@ -194,7 +196,7 @@ fn fetch_archive(
 ) -> Result<Snapshot> {
     let bytes = http_get(url, None)?.0;
     let reader = Reader::Archive {
-        bytes,
+        files: archive_index(&bytes)?,
         prefix: prefix.to_string(),
     };
     let _ = root;
@@ -208,7 +210,7 @@ enum Reader {
         cache: Option<PathBuf>,
     },
     Archive {
-        bytes: Vec<u8>,
+        files: HashMap<String, Vec<u8>>,
         prefix: String,
     },
 }
@@ -253,7 +255,7 @@ impl Reader {
                 }
             }
             Self::Http { base, cache } => http_object(base, name, optional, cache.as_deref()),
-            Self::Archive { bytes, prefix } => archive_object(bytes, prefix, name, optional),
+            Self::Archive { files, prefix } => archive_lookup(files, prefix, name, optional),
         }
     }
 }
@@ -263,18 +265,18 @@ fn snapshot_from(reader: &Reader, via_archive: bool, primary: bool) -> Result<Sn
         .read("index.json", false)?
         .ok_or_else(|| CatalogError::new("Cannot read catalog object index.json"))?;
     let root_index = decode_object(&manifest_bytes)
-        .map_err(|error| CatalogError::new(format!("Catalog index: {}", error.0)))?;
+        .map_err(|error| CatalogError::new(format!("Catalog index: {}", error)))?;
     manifest::root(Some(&Value::Object(root_index.clone())))
-        .map_err(|error| CatalogError::new(format!("Catalog index: {}", error.0)))?;
+        .map_err(|error| CatalogError::new(format!("Catalog index: {}", error)))?;
     let datasets = string_list(&root_index, "datasets");
     let packages = string_list(&root_index, "packages");
     let mut files = BTreeMap::new();
     files.insert("index.json".into(), manifest_bytes);
     if let Some(labels) = reader.read("labels.json", true)? {
         let decoded = decode_object(&labels)
-            .map_err(|error| CatalogError::new(format!("labels.json: {}", error.0)))?;
+            .map_err(|error| CatalogError::new(format!("labels.json: {}", error)))?;
         manifest::normalize_labels(Some(&Value::Object(decoded)))
-            .map_err(|error| CatalogError::new(format!("labels.json: {}", error.0)))?;
+            .map_err(|error| CatalogError::new(format!("labels.json: {}", error)))?;
         files.insert("labels.json".into(), labels);
     }
     if primary {
@@ -289,9 +291,9 @@ fn snapshot_from(reader: &Reader, via_archive: bool, primary: bool) -> Result<Sn
             .read(name, false)?
             .ok_or_else(|| CatalogError::new(format!("Cannot read catalog object {name}")))?;
         let decoded = decode_object(&bytes)
-            .map_err(|error| CatalogError::new(format!("{name}: {}", error.0)))?;
+            .map_err(|error| CatalogError::new(format!("{name}: {}", error)))?;
         manifest::dataset(name, Some(&Value::Object(decoded)))
-            .map_err(|error| CatalogError::new(format!("{name}: {}", error.0)))?;
+            .map_err(|error| CatalogError::new(format!("{name}: {}", error)))?;
         files.insert(name.clone(), bytes);
         let prefix = name.strip_suffix("index.json").unwrap_or(name);
         for sibling in SIBLINGS {
@@ -312,14 +314,14 @@ fn snapshot_from(reader: &Reader, via_archive: bool, primary: bool) -> Result<Sn
                             CatalogError::new(format!("Cannot read catalog object {name}"))
                         })?;
                         let decoded = decode_object(&bytes)
-                            .map_err(|error| CatalogError::new(format!("{name}: {}", error.0)))?;
+                            .map_err(|error| CatalogError::new(format!("{name}: {}", error)))?;
                         let parsed = manifest::parse_package(
                             name,
                             Some(&Value::Object(decoded)),
                             false,
                             true,
                         )
-                        .map_err(|error| CatalogError::new(format!("{name}: {}", error.0)))?;
+                        .map_err(|error| CatalogError::new(format!("{name}: {}", error)))?;
                         let identity = parsed
                             .get("info_hash")
                             .and_then(Value::as_str)
@@ -393,8 +395,11 @@ fn http_object(
             }
             Ok(Some(bytes))
         }
-        Err(error) if optional && error.0.contains("HTTP 404") => Ok(None),
-        Err(error) => fail(format!("Cannot read catalog object {name}: {}", error.0)),
+        Err(error) if optional && error.http_status() == Some(404) => Ok(None),
+        Err(error) if error.is_transport() => Err(CatalogError::transport(format!(
+            "Cannot read catalog object {name}: {error}"
+        ))),
+        Err(error) => fail(format!("Cannot read catalog object {name}: {error}")),
     }
 }
 
@@ -418,15 +423,22 @@ fn http_get(url: &str, etag: Option<&str>) -> Result<(Vec<u8>, Option<String>, b
                 .take((MAX_CATALOG + 1) as u64)
                 .read_to_end(&mut bytes)
                 .map_err(|error| {
-                    CatalogError::new(format!("Cannot read catalog object: connection {error}"))
+                    CatalogError::transport(format!(
+                        "Cannot read catalog object: connection {error}"
+                    ))
                 })?;
             if bytes.len() > MAX_CATALOG {
                 return fail("Catalog object exceeds size limit");
             }
             Ok((bytes, tag, false))
         }
-        Err(ureq::Error::Status(code, _)) => fail(format!("Catalog mirror HTTP {code}")),
-        Err(error) => fail(format!("connection {error}")),
+        Err(ureq::Error::Status(code, _)) => Err(crate::error::CatalogError::http(
+            code,
+            format!("Catalog mirror HTTP {code}"),
+        )),
+        Err(error) => Err(crate::error::CatalogError::transport(format!(
+            "connection {error}"
+        ))),
     }
 }
 
@@ -454,34 +466,37 @@ fn base64_decode(text: &str) -> Option<Vec<u8>> {
     base64::engine::general_purpose::STANDARD.decode(text).ok()
 }
 
-fn archive_object(
-    bytes: &[u8],
-    prefix: &str,
-    name: &str,
-    optional: bool,
-) -> Result<Option<Vec<u8>>> {
+fn archive_index(bytes: &[u8]) -> Result<HashMap<String, Vec<u8>>> {
     let cursor = std::io::Cursor::new(bytes);
-    let mut archive =
-        zip::ZipArchive::new(cursor).map_err(|error| CatalogError::new(error.to_string()))?;
-    let target = format!("{prefix}{name}");
+    let mut archive = zip::ZipArchive::new(cursor).map_err(CatalogError::new)?;
+    let mut files = HashMap::new();
     for index in 0..archive.len() {
-        let file = archive
-            .by_index(index)
-            .map_err(|error| CatalogError::new(error.to_string()))?;
+        let file = archive.by_index(index).map_err(CatalogError::new)?;
         let entry = file.name().replace('\\', "/");
         if entry.contains("..") {
             continue;
         }
-        if entry == target {
-            let mut out = Vec::new();
-            file.take((MAX_CATALOG + 1) as u64)
-                .read_to_end(&mut out)
-                .map_err(|error| CatalogError::new(error.to_string()))?;
-            if out.len() > MAX_CATALOG {
-                return fail("Catalog object exceeds size limit");
-            }
-            return Ok(Some(out));
+        let mut out = Vec::new();
+        file.take((MAX_CATALOG + 1) as u64)
+            .read_to_end(&mut out)
+            .map_err(CatalogError::new)?;
+        if out.len() > MAX_CATALOG {
+            return fail("Catalog object exceeds size limit");
         }
+        files.insert(entry, out);
+    }
+    Ok(files)
+}
+
+fn archive_lookup(
+    files: &HashMap<String, Vec<u8>>,
+    prefix: &str,
+    name: &str,
+    optional: bool,
+) -> Result<Option<Vec<u8>>> {
+    let target = format!("{prefix}{name}");
+    if let Some(bytes) = files.get(&target) {
+        return Ok(Some(bytes.clone()));
     }
     if optional {
         Ok(None)
@@ -849,7 +864,13 @@ fn apply_root_files(
             continue;
         }
         if local.as_deref() != Some(desired_digest.as_str()) {
-            writes.insert(name.into(), Some(fs::read(work.join(name))?));
+            let bytes = fs::read(work.join(name))?;
+            if name == "easytier.json" {
+                let decoded = decode_object(&bytes)
+                    .map_err(|error| CatalogError::new(format!("easytier.json: {error}")))?;
+                crate::edits::validate_easytier(&decoded)?;
+            }
+            writes.insert(name.into(), Some(bytes));
         }
         records.insert(
             name.into(),

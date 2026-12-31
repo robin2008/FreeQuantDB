@@ -45,7 +45,11 @@ pub fn write_publication(args: &Map<String, Value>) -> Result<Value> {
         let proposal = args.get("index").cloned().unwrap_or(json!({}));
         let package = args.get("package").cloned().unwrap_or(Value::Null);
         let index_path = format!("{scope}/index.json");
-        let previous = files::raw_index(root, &index_path).unwrap_or_default();
+        let previous = match files::raw_index(root, &index_path) {
+            Ok(value) => value,
+            Err(error) if error.is_missing() => Map::new(),
+            Err(error) => return Err(error),
+        };
         let mut merged = Map::new();
         merged.insert("name".into(), json!(scope));
         for key in ["name", "kind", "period_states", "provided_range"] {
@@ -130,6 +134,8 @@ fn import_local(root: &Path, source: &Path, relative: Option<&str>) -> Result<Ve
             let decoded = decode_object(&bytes)?;
             if name == "labels.json" {
                 manifest::normalize_labels(Some(&Value::Object(decoded)))?;
+            } else {
+                validate_easytier(&decoded)?;
             }
             let previous = files::records(root)?;
             let mut records = previous.clone();
@@ -144,15 +150,31 @@ fn import_local(root: &Path, source: &Path, relative: Option<&str>) -> Result<Ve
     let mut changes = BTreeMap::new();
     let mut descriptors = Vec::new();
     for (name, path) in &discovered {
-        let bytes = fs::read(path)?;
-        if bytes.len() > MAX_CATALOG {
-            return fail("Catalog descriptor exceeds the supported size");
-        }
+        let bytes = {
+            use std::io::Read;
+            let file = fs::File::open(path)?;
+            let mut bytes = Vec::new();
+            file.take((MAX_CATALOG + 1) as u64)
+                .read_to_end(&mut bytes)?;
+            if bytes.len() > MAX_CATALOG {
+                return fail("Catalog descriptor exceeds the supported size");
+            }
+            bytes
+        };
         let decoded = decode_object(&bytes)?;
         if name.ends_with("/index.json") {
             manifest::dataset(name, Some(&Value::Object(decoded)))?;
         } else {
             manifest::parse_package(name, Some(&Value::Object(decoded)), true, false)?;
+            let scope = manifest::scope_of_package(name)?;
+            let parent = format!("{scope}/index.json");
+            let parent_ready = discovered.contains_key(&parent)
+                || checked(root, &format!("catalog/{parent}"))?.is_file();
+            if !parent_ready {
+                return fail(format!(
+                    "Import dataset index {parent} before its package {name}"
+                ));
+            }
         }
         let visible = checked(root, &format!("catalog/{name}"))?;
         if fs::read(&visible).ok().as_deref() != Some(bytes.as_slice()) {
@@ -187,10 +209,10 @@ fn import_local(root: &Path, source: &Path, relative: Option<&str>) -> Result<Ve
         let flat = if label_root.join("labels.json").is_file() {
             let labels = fs::read(label_root.join("labels.json"))?;
             let decoded = decode_object(&labels).map_err(|error| {
-                crate::error::CatalogError::new(format!("labels.json: {}", error.0))
+                crate::error::CatalogError::new(format!("labels.json: {}", error))
             })?;
             manifest::normalize_labels(Some(&Value::Object(decoded))).map_err(|error| {
-                crate::error::CatalogError::new(format!("labels.json: {}", error.0))
+                crate::error::CatalogError::new(format!("labels.json: {}", error))
             })?
         } else {
             Default::default()
@@ -382,6 +404,98 @@ fn walk(root: &Path) -> Result<Vec<PathBuf>> {
         }
     }
     Ok(out)
+}
+
+pub(crate) fn validate_easytier(config: &Map<String, Value>) -> Result<()> {
+    let allowed = [
+        "schema_version",
+        "bootstrap",
+        "network_name",
+        "network_secret",
+        "ipv4_subnet",
+    ];
+    if config.keys().any(|key| !allowed.contains(&key.as_str()))
+        || config.get("schema_version").and_then(Value::as_i64) != Some(1)
+        || !config.contains_key("bootstrap")
+    {
+        return fail("公共组网配置的版本或字段有误。");
+    }
+    if (config.contains_key("network_secret") || config.contains_key("ipv4_subnet"))
+        && !(config.contains_key("network_name")
+            && config.contains_key("network_secret")
+            && config.contains_key("ipv4_subnet"))
+    {
+        return fail("公开网络配置必须同时包含网络名、公开口令和 IPv4 子网。");
+    }
+    let Some(Value::Array(rows)) = config.get("bootstrap") else {
+        return fail("至少需要一个组网入口。");
+    };
+    if let Some(subnet) = config.get("ipv4_subnet") {
+        validate_public_subnet(subnet)?;
+    }
+    for row in rows {
+        let text = row.as_str().unwrap_or("");
+        let Some((scheme, rest)) = text.split_once("://") else {
+            return fail("组网入口支持 TCP、UDP 和 WSS。端口范围为 1–65535，WSS 可省略端口。");
+        };
+        if !matches!(scheme, "tcp" | "udp" | "wss") {
+            return fail("组网入口支持 TCP、UDP 和 WSS。端口范围为 1–65535，WSS 可省略端口。");
+        }
+        let (host, port) = rest
+            .rsplit_once(':')
+            .map(|(host, port)| (host, port.parse::<u16>().ok()))
+            .unwrap_or((rest, if scheme == "wss" { Some(443) } else { None }));
+        if host.is_empty()
+            || !host
+                .chars()
+                .all(|ch| ch.is_ascii_alphanumeric() || matches!(ch, '.' | '-'))
+            || !matches!(port, Some(1..=65535))
+        {
+            return fail("组网入口支持 TCP、UDP 和 WSS。端口范围为 1–65535，WSS 可省略端口。");
+        }
+    }
+    Ok(())
+}
+
+fn validate_public_subnet(value: &Value) -> Result<()> {
+    let text = value.as_str().unwrap_or("");
+    let Some((address, prefix)) = text.split_once('/') else {
+        return fail("公开网络需要有效的 IPv4 子网。");
+    };
+    let Ok(prefix) = prefix.parse::<u32>() else {
+        return fail("公开网络需要有效的 IPv4 子网。");
+    };
+    let parts: Vec<_> = address.split('.').collect();
+    if parts.len() != 4 || !(16..=24).contains(&prefix) {
+        return fail("公开网络需要 /16 至 /24 的私有 IPv4 子网，并避开隔离 NAT 网段。");
+    }
+    let mut octets = [0u8; 4];
+    for (index, part) in parts.iter().enumerate() {
+        let Ok(octet) = part.parse::<u8>() else {
+            return fail("公开网络需要有效的 IPv4 子网。");
+        };
+        if part != &octet.to_string() {
+            return fail("公开网络需要有效的 IPv4 子网。");
+        }
+        octets[index] = octet;
+    }
+    let value = u32::from_be_bytes(octets);
+    let mask = if prefix == 0 {
+        0
+    } else {
+        u32::MAX << (32 - prefix)
+    };
+    if value & mask != value {
+        return fail("公开网络需要有效的 IPv4 子网。");
+    }
+    let private = (value & 0xff00_0000 == 0x0a00_0000)
+        || (value & 0xfff0_0000 == 0xac10_0000)
+        || (value & 0xffff_0000 == 0xc0a8_0000);
+    let nat = value <= 0x0a00_02ff && (value | !mask) >= 0x0a00_0200;
+    if !private || nat {
+        return fail("公开网络需要 /16 至 /24 的私有 IPv4 子网，并避开隔离 NAT 网段。");
+    }
+    Ok(())
 }
 
 fn manual_records(previous: &Map<String, Value>, paths: Vec<String>) -> Map<String, Value> {
