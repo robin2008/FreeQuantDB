@@ -1,21 +1,44 @@
 """Java and Rust rebuild the same SQLite active index for one local package."""
 
-from datetime import date
+from datetime import date, datetime
 import hashlib
 import json
-import os
 from pathlib import Path
 import sqlite3
 
 import pyarrow as pa
 import pyarrow.parquet as pq
+import pytest
 
+from fqdb.backend.spring import selected_backend
 from fqdb.config import Config
 
+
+pytestmark = pytest.mark.skipif(
+    selected_backend() != "rust",
+    reason="Set FQDB_BACKEND=rust to run the Java/Rust catalog adoption checks.",
+)
 
 SCOPE = "cn/stock/base/1d"
 DAY = "2005-01-04"
 PERIOD = "2005"
+
+
+def _reset_core() -> None:
+    from fqdb.backend import spring
+
+    spring.core.close()
+    spring.core.after_fork()
+
+
+@pytest.fixture
+def use_backend(monkeypatch):
+    def _use(backend: str) -> None:
+        _reset_core()
+        monkeypatch.setenv("FQDB_BACKEND", backend)
+
+    yield _use
+    _reset_core()
 
 
 def _write_fixture(root: Path) -> None:
@@ -65,26 +88,16 @@ def _write_fixture(root: Path) -> None:
     )
 
 
-def _adopt(backend: str, root: Path) -> None:
-    from fqdb.backend import spring
-    from fqdb.config import Config
+def _adopt(use_backend, backend: str, root: Path) -> None:
     from workbench_http import Resident
 
-    previous = os.environ.get("FQDB_BACKEND")
-    spring.core.close()
-    spring.core.after_fork()
-    os.environ["FQDB_BACKEND"] = backend
+    use_backend(backend)
     owner = Resident(Config(root))
     try:
         owner.client.ensure()
     finally:
         owner.close()
-        spring.core.close()
-        spring.core.after_fork()
-        if previous is None:
-            os.environ.pop("FQDB_BACKEND", None)
-        else:
-            os.environ["FQDB_BACKEND"] = previous
+        _reset_core()
 
 
 def _index(root: Path) -> dict:
@@ -109,14 +122,14 @@ def _index(root: Path) -> dict:
     }
 
 
-def test_java_and_rust_adoption_rebuild_the_same_sqlite_index(tmp_path):
+def test_java_and_rust_adoption_rebuild_the_same_sqlite_index(tmp_path, use_backend):
     java_root = tmp_path / "java"
     rust_root = tmp_path / "rust"
     _write_fixture(java_root)
     _write_fixture(rust_root)
     before = hashlib.sha256((java_root / "data" / SCOPE / "2005" / "2005.parquet").read_bytes()).hexdigest()
-    _adopt("java", java_root)
-    _adopt("rust", rust_root)
+    _adopt(use_backend, "java", java_root)
+    _adopt(use_backend, "rust", rust_root)
     java_index = _index(java_root)
     rust_index = _index(rust_root)
     assert java_index["parquet"] == before
@@ -128,25 +141,17 @@ def test_java_and_rust_adoption_rebuild_the_same_sqlite_index(tmp_path):
     assert java_index["active"]
 
 
-def _rust(operation, **args):
+def _rust(use_backend, operation, **args):
     from fqdb.backend import spring
 
-    previous = os.environ.get("FQDB_BACKEND")
-    spring.core.close()
-    spring.core.after_fork()
-    os.environ["FQDB_BACKEND"] = "rust"
+    use_backend("rust")
     try:
         return spring.manage(operation, args)
     finally:
-        spring.core.close()
-        spring.core.after_fork()
-        if previous is None:
-            os.environ.pop("FQDB_BACKEND", None)
-        else:
-            os.environ["FQDB_BACKEND"] = previous
+        _reset_core()
 
 
-def test_rust_scan_reads_zstd_and_timestamp_columns(tmp_path):
+def test_rust_scan_reads_zstd_and_timestamp_columns(tmp_path, use_backend):
     root = tmp_path / "scan"
     Config(root)
     data = root / "data" / SCOPE / "2005" / "2005.parquet"
@@ -156,10 +161,7 @@ def test_rust_scan_reads_zstd_and_timestamp_columns(tmp_path):
             {
                 "instrument": ["synthetic-a", "synthetic-b"],
                 "trading_date": pa.array(
-                    [
-                        __import__("datetime").datetime.fromisoformat(DAY),
-                        __import__("datetime").datetime.fromisoformat(DAY),
-                    ],
+                    [datetime.fromisoformat(DAY), datetime.fromisoformat(DAY)],
                     type=pa.timestamp("us"),
                 ),
                 "close": [1.0, 2.0],
@@ -197,14 +199,14 @@ def test_rust_scan_reads_zstd_and_timestamp_columns(tmp_path):
         ),
         encoding="utf-8",
     )
-    scanned = _rust("catalog.scan_files", root=str(root), readonly=True)["value"]
+    scanned = _rust(use_backend, "catalog.scan_files", root=str(root), readonly=True)["value"]
     package = scanned["packages"][0]
     assert package["local_status"] == "available"
     assert package["observed"]["data_days"] == 1
     assert package["coverage_status"] == "verified"
 
 
-def test_rust_range_and_child_scope_filters(tmp_path):
+def test_rust_range_and_child_scope_filters(tmp_path, use_backend):
     root = tmp_path / "range"
     Config(root)
     parent = root / "catalog" / SCOPE
@@ -243,6 +245,7 @@ def test_rust_range_and_child_scope_filters(tmp_path):
     )
     (child / "2005" / "2005.parquet.json").write_text(json.dumps(package), encoding="utf-8")
     ranged = _rust(
+        use_backend,
         "catalog.read_range",
         root=str(root),
         scope=SCOPE,
@@ -250,14 +253,14 @@ def test_rust_range_and_child_scope_filters(tmp_path):
         end="2005-12-31",
     )["value"]
     assert [row["path"] for row in ranged[1]] == [f"{SCOPE}/2005/2005.parquet.json"]
-    scanned = _rust("catalog.scan_files", root=str(root), scope=SCOPE, readonly=True)["value"]
+    scanned = _rust(use_backend, "catalog.scan_files", root=str(root), scope=SCOPE, readonly=True)["value"]
     assert [row["path"] for row in scanned["packages"]] == [
         f"{SCOPE}/2005/2005.parquet.json",
         f"{SCOPE}/2006/2006.parquet.json",
     ]
 
 
-def test_magnet_only_package_is_not_marked_verified(tmp_path):
+def test_magnet_only_package_is_not_marked_verified(tmp_path, use_backend):
     root = tmp_path / "magnet"
     _write_fixture(root)
     descriptor = root / "catalog" / SCOPE / "2005" / "2005.parquet.json"
@@ -265,9 +268,10 @@ def test_magnet_only_package_is_not_marked_verified(tmp_path):
     body.pop("sha256")
     body["magnet"] = "magnet:?xt=urn:btih:" + "ab" * 20
     descriptor.write_text(json.dumps(body), encoding="utf-8")
-    _adopt("rust", root)
+    _adopt(use_backend, "rust", root)
     assert _index(root)["active"] == []
     verified = _rust(
+        use_backend,
         "package.verify_hashes",
         root=str(root),
         descriptors=[f"{SCOPE}/2005/2005.parquet.json"],
@@ -275,13 +279,13 @@ def test_magnet_only_package_is_not_marked_verified(tmp_path):
     assert verified["results"][0]["status"] == "unavailable"
 
 
-def test_replacement_content_gets_a_new_version_slot(tmp_path):
+def test_replacement_content_gets_a_new_version_slot(tmp_path, use_backend):
     java_root = tmp_path / "java"
     rust_root = tmp_path / "rust"
     _write_fixture(java_root)
     _write_fixture(rust_root)
-    _adopt("java", java_root)
-    _adopt("rust", rust_root)
+    _adopt(use_backend, "java", java_root)
+    _adopt(use_backend, "rust", rust_root)
     for root in (java_root, rust_root):
         data = root / "data" / SCOPE / "2005" / "2005.parquet"
         pq.write_table(
@@ -299,8 +303,8 @@ def test_replacement_content_gets_a_new_version_slot(tmp_path):
         body["sha256"] = hashlib.sha256(data.read_bytes()).hexdigest()
         body["size_bytes"] = data.stat().st_size
         descriptor.write_text(json.dumps(body), encoding="utf-8")
-    _adopt("java", java_root)
-    _adopt("rust", rust_root)
+    _adopt(use_backend, "java", java_root)
+    _adopt(use_backend, "rust", rust_root)
     java_index = _index(java_root)
     rust_index = _index(rust_root)
     assert java_index["active"] == rust_index["active"]
@@ -308,14 +312,14 @@ def test_replacement_content_gets_a_new_version_slot(tmp_path):
     assert len({row[3] for row in rust_index["entries"]}) == 2
 
 
-def test_failed_verification_invalidates_the_active_row(tmp_path):
+def test_failed_verification_invalidates_the_active_row(tmp_path, use_backend):
     root = tmp_path / "invalid"
     _write_fixture(root)
-    _adopt("rust", root)
+    _adopt(use_backend, "rust", root)
     assert _index(root)["active"]
     descriptor = root / "catalog" / SCOPE / "2005" / "2005.parquet.json"
     body = json.loads(descriptor.read_text(encoding="utf-8"))
     body["sha256"] = "0" * 64
     descriptor.write_text(json.dumps(body), encoding="utf-8")
-    _adopt("rust", root)
+    _adopt(use_backend, "rust", root)
     assert _index(root)["active"] == []
