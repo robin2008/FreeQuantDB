@@ -1,11 +1,19 @@
+import os
 import subprocess
 import sys
 import time
+
+import pytest
 
 from fqdb.service.client import Client
 from fqdb.backend.spring import _command
 from gateway_helpers import wait_for
 from test_contracts import setup_store
+
+pytestmark = pytest.mark.skipif(
+    os.environ.get("FQDB_BACKEND", "java").strip().lower() == "rust",
+    reason="Resident HTTP service ownership stays on the Java default; M1 covers the Rust root lock separately.",
+)
 
 
 def test_second_service_rejected_and_provider_restores_explicit_upload_preference(data_root):

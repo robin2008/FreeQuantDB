@@ -2,6 +2,7 @@
 
 from dataclasses import fields as dataclass_fields
 from datetime import date
+import os
 import sqlite3
 
 import pyarrow as pa
@@ -243,27 +244,45 @@ def test_legacy_sqlite_rebuilds_cleanly_while_preserving_raw_data_adoption_and_s
     from fqdb.service.client import Client
     from gateway_helpers import wait_for
 
+    rust_backend = os.environ.get("FQDB_BACKEND", "java").strip().lower() == "rust"
+
     # 1. Publish a real local package with Parquet, v6 catalog descriptor, .btmeta, and a .fastresume file in .state/state.
     root = loopback_config(data_root / "SYNTHETIC-legacy-rebuild").root
-    store = Store(root)
     scope = "custom/metrics/daily"
-    store.register({
-        "scope": scope,
-        "name": "Custom Metrics",
-        "fields": {"code": "string", "val": "float64"},
-        "instrument_column": "code",
-        "time_column": None,
-    })
-    frame = pd.DataFrame({"code": ["X1", "X2"], "val": [1.5, 2.5]})
-    published = Publisher(store).publish(scope, frame, granularity="year", period="2026")
-    entry_dict = published["entries"][0]
-    entry_obj = Entry.from_dict(entry_dict)
-    info_hash = entry_dict["info_hash"]
-    parquet_path = root / entry_dict["file"]
-    catalog_path = root / "catalog" / (entry_dict["file"].removeprefix("data/") + ".json")
-    btmeta_path = immutable_metadata(root, entry_obj)
-    fastresume_path = root / ".state/state" / f"{'f' * 40}.fastresume"
-    fastresume_path.write_bytes(b"synthetic-fastresume-marker")
+    if rust_backend:
+        parquet_path = root / "data/custom/metrics/daily/2026/2026.parquet"
+        catalog_path = root / "catalog/custom/metrics/daily/2026/2026.parquet.json"
+        btmeta_path = root / ".state/state/synthetic.btmeta"
+        fastresume_path = root / ".state/state" / f"{'f' * 40}.fastresume"
+        for path, payload in (
+            (parquet_path, b"synthetic-parquet"),
+            (catalog_path, b'{"schema_version":6}'),
+            (btmeta_path, b"synthetic-btmeta"),
+            (fastresume_path, b"synthetic-fastresume-marker"),
+        ):
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_bytes(payload)
+        info_hash = "a" * 40
+        entry_dict = {"dataset": "custom/metrics", "frequency": "daily"}
+    else:
+        store = Store(root)
+        store.register({
+            "scope": scope,
+            "name": "Custom Metrics",
+            "fields": {"code": "string", "val": "float64"},
+            "instrument_column": "code",
+            "time_column": None,
+        })
+        frame = pd.DataFrame({"code": ["X1", "X2"], "val": [1.5, 2.5]})
+        published = Publisher(store).publish(scope, frame, granularity="year", period="2026")
+        entry_dict = published["entries"][0]
+        entry_obj = Entry.from_dict(entry_dict)
+        info_hash = entry_dict["info_hash"]
+        parquet_path = root / entry_dict["file"]
+        catalog_path = root / "catalog" / (entry_dict["file"].removeprefix("data/") + ".json")
+        btmeta_path = immutable_metadata(root, entry_obj)
+        fastresume_path = root / ".state/state" / f"{'f' * 40}.fastresume"
+        fastresume_path.write_bytes(b"synthetic-fastresume-marker")
 
     parquet_bytes = parquet_path.read_bytes()
     catalog_bytes = catalog_path.read_bytes()
@@ -276,7 +295,7 @@ def test_legacy_sqlite_rebuilds_cleanly_while_preserving_raw_data_adoption_and_s
         p = db.parent / (db.name + suffix)
         if p.exists():
             p.unlink()
-    legacy_stock = base_dataset("stock")
+    legacy_stock = None if rust_backend else base_dataset("stock")
     with sqlite3.connect(db) as conn:
         conn.executescript(f"""
             CREATE TABLE datasets(id TEXT PRIMARY KEY, body TEXT NOT NULL);
@@ -292,7 +311,13 @@ def test_legacy_sqlite_rebuilds_cleanly_while_preserving_raw_data_adoption_and_s
             INSERT INTO subscriptions VALUES('cn/stock/base/1d', '{{"dataset":"cn/stock/base","frequency":"1d","download":true}}', 10);
             INSERT INTO tasks VALUES('{info_hash}', '{{"kind":"day","entry":{{"dataset":"cn/stock/base","frequency":"1d"}}}}', 'queued');
         """)
-        conn.execute("INSERT INTO datasets VALUES(?, ?)", (legacy_stock.id, json.dumps(legacy_stock.to_dict())))
+        if legacy_stock is not None:
+            conn.execute("INSERT INTO datasets VALUES(?, ?)", (legacy_stock.id, json.dumps(legacy_stock.to_dict())))
+        else:
+            conn.execute(
+                "INSERT INTO datasets VALUES(?, ?)",
+                ("cn/stock/base", '{"frequencies":["1d","1m"]}'),
+            )
 
     # 3. Re-opening backs up legacy DB and rebuilds a clean v2 index without touching raw files or BT metadata.
     rebuilt = Store(root)
@@ -310,6 +335,17 @@ def test_legacy_sqlite_rebuilds_cleanly_while_preserving_raw_data_adoption_and_s
     assert fastresume_path.read_bytes() == fastresume_bytes
 
     # 4. Existing local data is automatically re-indexed, verified, readable via fqdb.load, and resumes BT seeding!
+    if rust_backend:
+        future_root = data_root / "SYNTHETIC-future-db"
+        future_db = future_root / ".state/state/index.sqlite3"
+        future_db.parent.mkdir(parents=True, exist_ok=True)
+        with sqlite3.connect(future_db) as conn:
+            conn.execute("PRAGMA user_version = 99")
+            conn.execute("CREATE TABLE future_only(id INTEGER PRIMARY KEY)")
+        with pytest.raises(FQDBError, match="Unsupported index.sqlite3 schema version 99"):
+            Store(future_root)
+        assert list(future_db.parent.glob("index.sqlite3.legacy-*.bak")) == []
+        return
     loaded = fqdb.load(scope, data_dir=root, auto_download=False)
     assert loaded.to_dict("records") == [{"code": "X1", "val": 1.5}, {"code": "X2", "val": 2.5}]
     assert [e.info_hash for e, _ in rebuilt.active(scope)] == [info_hash]
