@@ -178,9 +178,7 @@ where
     match field {
         Field::Str(value) => {
             let day = value.get(..10)?;
-            chrono::NaiveDate::parse_from_str(day, "%Y-%m-%d")
-                .ok()
-                .map(|parsed| parsed.to_string())
+            crate::manifest::canonical_date(day).map(|parsed| parsed.to_string())
         }
         Field::Date(days) => {
             chrono::NaiveDate::from_num_days_from_ce_opt(*days + 719_163).map(|day| day.to_string())
@@ -219,8 +217,10 @@ fn saved_inspection(
     if fingerprint.first()?.as_u64()? != size || fingerprint.get(1)?.as_i64()? != mtime {
         return None;
     }
-    if fingerprint.get(2) != dataset.get("instrument_column")
+    if fingerprint.len() < 5
+        || fingerprint.get(2) != dataset.get("instrument_column")
         || fingerprint.get(3) != dataset.get("time_column")
+        || fingerprint.get(4) != dataset.get("archive_timezone")
     {
         return None;
     }
@@ -238,7 +238,13 @@ fn store_inspection(
     let dir = root.join(".state/catalog/inspections");
     std::fs::create_dir_all(&dir)?;
     let body = json!({
-        "fingerprint": [size, mtime, dataset.get("instrument_column"), dataset.get("time_column")],
+        "fingerprint": [
+            size,
+            mtime,
+            dataset.get("instrument_column"),
+            dataset.get("time_column"),
+            dataset.get("archive_timezone"),
+        ],
         "observed": observed,
     });
     fqdb_store::write_atomic(

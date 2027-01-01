@@ -1,5 +1,7 @@
 use std::path::{Path, PathBuf};
 
+use url::Url;
+
 use crate::error::{fail, Result};
 
 pub const OFFICIAL: &str =
@@ -20,32 +22,26 @@ pub fn root(value: &str) -> Result<String> {
             return fail("Catalog sources must be local paths or HTTP(S) URLs");
         }
         let without_query = value.split(['?', '#']).next().unwrap_or(value);
-        let rest = without_query
-            .split_once("://")
-            .map(|(_, rest)| rest)
-            .unwrap_or("");
-        let host = rest.split('/').next().unwrap_or("");
-        if host.contains('@') {
+        let parsed = Url::parse(without_query)
+            .map_err(|_| crate::error::CatalogError::new("Invalid catalog URL"))?;
+        if parsed.host().is_none() || !parsed.username().is_empty() || parsed.password().is_some() {
             return fail("Catalog mirror requires a host and cannot embed credentials");
         }
-        if host.is_empty() {
-            return fail("Catalog mirror requires a host and cannot embed credentials");
-        }
-        let host_name = host.split(':').next().unwrap_or(host);
-        if host_name.eq_ignore_ascii_case("github.com")
-            || host_name.eq_ignore_ascii_case("www.github.com")
-        {
+        let host = parsed.host_str().unwrap_or("");
+        if host.eq_ignore_ascii_case("github.com") || host.eq_ignore_ascii_case("www.github.com") {
             return fail("Use a GitHub Raw catalog URL, not a repository/blob HTML page");
         }
-        let path = rest
-            .find('/')
-            .map(|index| rest[index..].trim_end_matches('/'))
+        let authority = without_query
+            .split_once("://")
+            .map(|(_, rest)| rest.split('/').next().unwrap_or(""))
             .unwrap_or("");
-        let path = path
-            .strip_suffix("/index.json")
-            .unwrap_or(path)
-            .trim_end_matches('/');
-        return Ok(format!("{protocol}://{host}{path}"));
+        if authority.is_empty() {
+            return fail("Catalog mirror requires a host and cannot embed credentials");
+        }
+        let path = parsed.path().trim_end_matches('/');
+        let path = path.strip_suffix("/index.json").unwrap_or(path);
+        let path = path.trim_end_matches('/');
+        return Ok(format!("{protocol}://{authority}{path}"));
     }
     let mut path = PathBuf::from(value);
     if value.starts_with("~/") || value.starts_with("~\\") {
@@ -113,4 +109,19 @@ pub fn github_archive(source: &str) -> Option<(String, String)> {
         format!("https://codeload.github.com/{owner}/{repo}/zip/{reference}"),
         prefix,
     ))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::root;
+
+    #[test]
+    fn mirror_urls_require_a_hostname() {
+        assert!(root("https://:443/index.json").is_err());
+        assert!(root("https://example.test/catalog/index.json").is_ok());
+        assert_eq!(
+            root("https://[::1]/catalog/index.json").unwrap(),
+            "https://[::1]/catalog"
+        );
+    }
 }

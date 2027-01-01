@@ -44,7 +44,7 @@ pub fn recover(root: &Path) -> Result<()> {
                     return fail("Catalog descriptor exceeds the supported size");
                 }
                 if let Some(parent) = target.parent() {
-                    fs::create_dir_all(parent)?;
+                    fqdb_store::create_dir_all_durable(parent)?;
                 }
                 write_atomic(&target, &bytes, false)?;
             }
@@ -120,7 +120,7 @@ pub fn apply(
             match bytes {
                 Some(payload) => {
                     if let Some(parent) = target.parent() {
-                        fs::create_dir_all(parent)?;
+                        fqdb_store::create_dir_all_durable(parent)?;
                     }
                     write_atomic(&target, payload, false)?;
                 }
@@ -159,7 +159,7 @@ fn read_bounded(path: &Path, limit: usize) -> Result<Vec<u8>> {
 
 fn remove_file(path: &Path) -> Result<()> {
     match fs::remove_file(path) {
-        Ok(()) => Ok(()),
+        Ok(()) => fqdb_store::sync_parent(path).map_err(Into::into),
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
         Err(error) => Err(error.into()),
     }

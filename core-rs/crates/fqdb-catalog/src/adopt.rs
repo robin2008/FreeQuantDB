@@ -1,5 +1,7 @@
 use std::fs;
 use std::path::Path;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::Duration;
 
 use fqdb_store::initialize_sqlite;
 use rusqlite::{Connection, OptionalExtension};
@@ -12,6 +14,11 @@ use crate::paths::{checked, readable, stamp_file};
 use crate::scan;
 
 pub fn adopt_all(root: &Path) -> Result<Value> {
+    adopt_all_until(root, None)
+}
+
+pub fn adopt_all_until(root: &Path, stop: Option<&AtomicBool>) -> Result<Value> {
+    wait_for_test_delay(root, stop);
     initialize_sqlite(
         root.join(".state/state/index.sqlite3")
             .to_str()
@@ -27,6 +34,9 @@ pub fn adopt_all(root: &Path) -> Result<Value> {
     let mut missing = 0;
     if let Some(packages) = scanned.get("packages").and_then(Value::as_array) {
         for package in packages {
+            if stop.is_some_and(|flag| flag.load(Ordering::SeqCst)) {
+                break;
+            }
             match adopt_one(root, package)? {
                 "adopted" => adopted += 1,
                 "missing" => missing += 1,
@@ -83,11 +93,18 @@ fn adopt_one(root: &Path, package: &Value) -> Result<&'static str> {
         let _ = crate::magnet::parse_uri(magnet.unwrap())?;
         return Ok("skipped");
     }
+    let current_digest = file_sha256(&path)?;
     let storage_hint = if let Some(magnet) = magnet {
         crate::magnet::parse_uri(magnet)?.1
     } else {
-        format!("sha256-{}", file_sha256(&path)?)
+        format!("sha256-{current_digest}")
     };
+    if let Some(expected) = &sha {
+        if expected != &current_digest {
+            invalidate_active_hash(root, scope, &day, Some(&storage_hint))?;
+            return Ok("invalid");
+        }
+    }
     if cache_valid(root, scope, &day, &storage_hint, sha.as_deref(), &path)? {
         return Ok("adopted");
     }
@@ -101,7 +118,6 @@ fn adopt_one(root: &Path, package: &Value) -> Result<&'static str> {
     if let Some(parent) = history.parent() {
         fs::create_dir_all(parent)?;
     }
-    let current_digest = file_sha256(&path)?;
     if history.exists() {
         let history_digest = file_sha256(&history)?;
         if history_digest != current_digest {
@@ -117,22 +133,11 @@ fn adopt_one(root: &Path, package: &Value) -> Result<&'static str> {
     if file_sha256(&history)? != current_digest {
         return fail("Adopted package history file does not match the local payload");
     }
-    let digest = file_sha256(&history)?;
+    let digest = current_digest;
     let Some((size, mtime)) = stamp_file(&history) else {
         invalidate_active(root, scope, &day)?;
         return Ok("missing");
     };
-    if let Some(expected) = &sha {
-        if expected != &digest {
-            let identity = if let Some(magnet) = magnet {
-                crate::magnet::parse_uri(magnet)?.1
-            } else {
-                format!("sha256-{digest}")
-            };
-            invalidate_active_hash(root, scope, &day, Some(&identity))?;
-            return Ok("invalid");
-        }
-    }
     let (storage, info_hash, local_hash) = if let Some(magnet) = magnet {
         let identity = crate::magnet::parse_uri(magnet)?.1;
         (identity.clone(), Some(identity), None)
@@ -172,10 +177,11 @@ fn adopt_one(root: &Path, package: &Value) -> Result<&'static str> {
     body.insert("format_version".into(), json!(2));
     let db = root.join(".state/state/index.sqlite3");
     let mut connection = Connection::open(db)?;
-    let slot = version_slot(&connection, scope, &day, &storage)?;
+    let transaction =
+        connection.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+    let slot = version_slot(&transaction, scope, &day, &storage)?;
     body.insert("version".into(), json!(slot.abs()));
-    let activate = should_activate(&connection, scope, &day, slot)?;
-    let transaction = connection.transaction()?;
+    let activate = should_activate(&transaction, scope, &day, slot)?;
     transaction.execute(
         "INSERT INTO entries(hash,scope,day,version,body) VALUES(?1,?2,?3,?4,?5)
          ON CONFLICT(hash) DO UPDATE SET scope=excluded.scope, day=excluded.day, version=excluded.version, body=excluded.body",
@@ -269,7 +275,12 @@ fn cache_valid(
     Ok(stamp_file(&history) == Some((size, mtime)))
 }
 
-fn should_activate(connection: &Connection, scope: &str, day: &str, slot: i64) -> Result<bool> {
+fn should_activate(
+    connection: &rusqlite::Transaction<'_>,
+    scope: &str,
+    day: &str,
+    slot: i64,
+) -> Result<bool> {
     let current: Option<i64> = connection
         .query_row(
             "SELECT entries.version FROM active JOIN entries ON entries.hash=active.hash
@@ -289,7 +300,12 @@ fn compare_slot(left: i64, right: i64) -> i64 {
     }
 }
 
-fn version_slot(connection: &Connection, scope: &str, day: &str, hash: &str) -> Result<i64> {
+fn version_slot(
+    connection: &rusqlite::Transaction<'_>,
+    scope: &str,
+    day: &str,
+    hash: &str,
+) -> Result<i64> {
     let existing: Option<i64> = connection
         .query_row("SELECT version FROM entries WHERE hash=?1", [hash], |row| {
             row.get(0)
@@ -350,6 +366,19 @@ pub fn digest_batch(root: &Path, paths: &[String]) -> Result<Value> {
         }
     }
     Ok(json!({"results": results, "bytes_read": bytes_read}))
+}
+
+fn wait_for_test_delay(root: &Path, stop: Option<&AtomicBool>) {
+    let marker = root.join(".state/catalog/adopt-delay");
+    if !marker.is_file() {
+        return;
+    }
+    for _ in 0..600 {
+        if stop.is_some_and(|flag| flag.load(Ordering::SeqCst)) {
+            return;
+        }
+        std::thread::sleep(Duration::from_millis(100));
+    }
 }
 
 pub fn verify_hashes(root: &Path, descriptors: &[String]) -> Result<Value> {

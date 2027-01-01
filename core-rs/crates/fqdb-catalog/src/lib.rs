@@ -244,6 +244,11 @@ fn read_range(args: &Map<String, Value>) -> Result<Value, CatalogError> {
             Err(error) => return Err(error),
         };
         let mut packages = Vec::new();
+        let provided = index
+            .as_ref()
+            .and_then(|row| row.get("provided_range"))
+            .and_then(Value::as_object)
+            .is_some_and(|range| !range.is_empty());
         let mut latest = index.as_ref().and_then(declared_latest);
         if index.is_some() {
             let mut indexes = Vec::new();
@@ -252,21 +257,46 @@ fn read_range(args: &Map<String, Value>) -> Result<Value, CatalogError> {
             paths.sort();
             let start = args.get("start").and_then(Value::as_str);
             let end = args.get("end").and_then(Value::as_str);
+            let target = match (start, end) {
+                (Some(start), Some(end)) => Some(if start >= end { start } else { end }),
+                (Some(start), None) => Some(start),
+                (None, Some(end)) => Some(end),
+                (None, None) => None,
+            };
+            let mut selected = Vec::new();
+            let mut outside = Vec::new();
             for path in paths {
+                if filename_overlaps(&path, start, end) {
+                    selected.push(path);
+                } else if !provided
+                    && target.is_some_and(|limit| latest.as_deref().unwrap_or("") < limit)
+                {
+                    if let Some(period_end) = filename_period_end(&path) {
+                        outside.push((period_end, path));
+                    }
+                }
+            }
+            outside.sort_by(|left, right| right.cmp(left));
+            for path in selected {
                 match files::package_file(root, &path) {
                     Ok(row) => {
-                        if let Some(days) = row.get("daily_rows").and_then(Value::as_object) {
-                            if let Some(day) = days.keys().max() {
-                                latest = Some(match latest {
-                                    Some(current) if current.as_str() >= day.as_str() => current,
-                                    _ => day.clone(),
-                                });
-                            }
-                        }
+                        latest = max_latest(latest, &row);
                         if period_overlaps(&row, start, end) {
                             packages.push(Value::Object(row));
                         }
                     }
+                    Err(error) if error.is_missing() => {}
+                    Err(error) => return Err(error),
+                }
+            }
+            for (period_end, path) in outside {
+                if latest.as_deref().unwrap_or("") >= target.unwrap_or("")
+                    || latest.as_deref().unwrap_or("") >= period_end.as_str()
+                {
+                    break;
+                }
+                match files::package_file(root, &path) {
+                    Ok(row) => latest = max_latest(latest, &row),
                     Err(error) if error.is_missing() => {}
                     Err(error) => return Err(error),
                 }
@@ -335,6 +365,50 @@ fn declared_latest(index: &Value) -> Option<String> {
         })
 }
 
+fn filename_period_end(path: &str) -> Option<String> {
+    let name = path.rsplit('/').next()?;
+    let period = name.strip_suffix(".parquet.json")?;
+    manifest::bounds_str(period)
+        .ok()
+        .map(|bounds| bounds.end.to_string())
+}
+
+fn max_latest(latest: Option<String>, row: &Map<String, Value>) -> Option<String> {
+    let Some(days) = row.get("daily_rows").and_then(Value::as_object) else {
+        return latest;
+    };
+    let Some(day) = days.keys().max() else {
+        return latest;
+    };
+    Some(match latest {
+        Some(current) if current.as_str() >= day.as_str() => current,
+        _ => day.clone(),
+    })
+}
+
+fn filename_overlaps(path: &str, start: Option<&str>, end: Option<&str>) -> bool {
+    let Some(name) = path.rsplit('/').next() else {
+        return true;
+    };
+    let Some(period) = name.strip_suffix(".parquet.json") else {
+        return true;
+    };
+    let Ok(bounds) = manifest::bounds_str(period) else {
+        return true;
+    };
+    if let Some(start) = start {
+        if bounds.end.to_string().as_str() < start {
+            return false;
+        }
+    }
+    if let Some(end) = end {
+        if bounds.start.to_string().as_str() > end {
+            return false;
+        }
+    }
+    true
+}
+
 fn period_overlaps(row: &Map<String, Value>, start: Option<&str>, end: Option<&str>) -> bool {
     let period = row.get("period").and_then(Value::as_str).unwrap_or("");
     let Ok(bounds) = manifest::bounds_str(period) else {
@@ -399,6 +473,13 @@ pub fn save_source(root: &Path, body: &Value) -> Result<Value, CatalogError> {
 
 pub fn adopt_root(root: &Path) -> Result<Value, CatalogError> {
     adopt::adopt_all(root)
+}
+
+pub fn adopt_root_until(
+    root: &Path,
+    stop: &std::sync::atomic::AtomicBool,
+) -> Result<Value, CatalogError> {
+    adopt::adopt_all_until(root, Some(stop))
 }
 
 fn read_public_config(args: &Map<String, Value>) -> Result<Value, CatalogError> {

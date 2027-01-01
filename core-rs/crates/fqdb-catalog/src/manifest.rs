@@ -146,14 +146,23 @@ pub fn dataset_identity(path: &str) -> Result<String> {
     validate_scope(Some(&Value::String(path[..path.len() - 11].to_string())))
 }
 
+pub fn canonical_date(text: &str) -> Option<NaiveDate> {
+    let canonical = text.len() == 10
+        && text.bytes().enumerate().all(|(index, byte)| match index {
+            4 | 7 => byte == b'-',
+            _ => byte.is_ascii_digit(),
+        });
+    if !canonical || text.starts_with("0000") {
+        return None;
+    }
+    NaiveDate::parse_from_str(text, "%Y-%m-%d").ok()
+}
+
 pub fn parse_date(value: Option<&Value>) -> Option<NaiveDate> {
     let Value::String(text) = value? else {
         return None;
     };
-    if text.len() != 10 || text.starts_with("0000") {
-        return None;
-    }
-    NaiveDate::parse_from_str(text, "%Y-%m-%d").ok()
+    canonical_date(text)
 }
 
 fn integer(value: Option<&Value>) -> Option<i128> {
@@ -353,13 +362,13 @@ pub fn empty_days(
         let period = bounds_str(key)?;
         let mut start = period.start;
         if first > start.to_string().as_str() {
-            start = NaiveDate::parse_from_str(first, "%Y-%m-%d")
-                .map_err(|_| crate::error::CatalogError::new("Invalid market package date"))?;
+            start = canonical_date(first)
+                .ok_or_else(|| crate::error::CatalogError::new("Invalid market package date"))?;
         }
         let mut end = period.end;
         if last < end.to_string().as_str() {
-            end = NaiveDate::parse_from_str(last, "%Y-%m-%d")
-                .map_err(|_| crate::error::CatalogError::new("Invalid market package date"))?;
+            end = canonical_date(last)
+                .ok_or_else(|| crate::error::CatalogError::new("Invalid market package date"))?;
         }
         let mut day = start;
         while day <= end {
@@ -832,5 +841,12 @@ mod tests {
             "archive_timezone": "GMT"
         });
         assert!(dataset("demo/table/index.json", Some(&gmt)).is_ok());
+    }
+
+    #[test]
+    fn package_dates_require_canonical_yyyy_mm_dd() {
+        assert!(parse_date(Some(&json!("2024-01-01"))).is_some());
+        assert!(parse_date(Some(&json!("2024- 1-01"))).is_none());
+        assert!(canonical_date("2024- 1-01").is_none());
     }
 }

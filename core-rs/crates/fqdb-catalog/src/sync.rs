@@ -130,8 +130,10 @@ fn fetch_index(root: &Path, source: &str, args: &Map<String, Value>) -> Result<S
             };
             let bytes = http_get(&url, None)?.0;
             read(&Reader::Archive {
-                files: archive_index(&bytes)?,
+                entries: archive_index(&bytes, &prefix)?,
+                bytes,
                 prefix,
+                inflated: std::sync::atomic::AtomicUsize::new(0),
             })
         }
         Err(error) => Err(error),
@@ -196,8 +198,10 @@ fn fetch_archive(
 ) -> Result<Snapshot> {
     let bytes = http_get(url, None)?.0;
     let reader = Reader::Archive {
-        files: archive_index(&bytes)?,
+        entries: archive_index(&bytes, prefix)?,
+        bytes,
         prefix: prefix.to_string(),
+        inflated: std::sync::atomic::AtomicUsize::new(0),
     };
     let _ = root;
     snapshot_from(&reader, true, primary)
@@ -210,8 +214,10 @@ enum Reader {
         cache: Option<PathBuf>,
     },
     Archive {
-        files: HashMap<String, Vec<u8>>,
+        bytes: Vec<u8>,
+        entries: HashMap<String, usize>,
         prefix: String,
+        inflated: std::sync::atomic::AtomicUsize,
     },
 }
 
@@ -255,7 +261,12 @@ impl Reader {
                 }
             }
             Self::Http { base, cache } => http_object(base, name, optional, cache.as_deref()),
-            Self::Archive { files, prefix } => archive_lookup(files, prefix, name, optional),
+            Self::Archive {
+                bytes,
+                entries,
+                prefix,
+                inflated,
+            } => archive_lookup(bytes, entries, prefix, name, optional, inflated),
         }
     }
 }
@@ -466,45 +477,58 @@ fn base64_decode(text: &str) -> Option<Vec<u8>> {
     base64::engine::general_purpose::STANDARD.decode(text).ok()
 }
 
-fn archive_index(bytes: &[u8]) -> Result<HashMap<String, Vec<u8>>> {
+const MAX_ARCHIVE_INFLATED: usize = MAX_CATALOG * 8;
+
+fn archive_index(bytes: &[u8], prefix: &str) -> Result<HashMap<String, usize>> {
     let cursor = std::io::Cursor::new(bytes);
     let mut archive = zip::ZipArchive::new(cursor).map_err(CatalogError::new)?;
-    let mut files = HashMap::new();
+    let mut entries = HashMap::new();
     for index in 0..archive.len() {
         let file = archive.by_index(index).map_err(CatalogError::new)?;
         let entry = file.name().replace('\\', "/");
-        if entry.contains("..") {
+        if entry.contains("..") || entry.ends_with('/') {
             continue;
         }
-        let mut out = Vec::new();
-        file.take((MAX_CATALOG + 1) as u64)
-            .read_to_end(&mut out)
-            .map_err(CatalogError::new)?;
-        if out.len() > MAX_CATALOG {
-            return fail("Catalog object exceeds size limit");
+        if !prefix.is_empty() && !entry.starts_with(prefix) {
+            continue;
         }
-        files.insert(entry, out);
+        entries.insert(entry, index);
     }
-    Ok(files)
+    Ok(entries)
 }
 
 fn archive_lookup(
-    files: &HashMap<String, Vec<u8>>,
+    bytes: &[u8],
+    entries: &HashMap<String, usize>,
     prefix: &str,
     name: &str,
     optional: bool,
+    inflated: &std::sync::atomic::AtomicUsize,
 ) -> Result<Option<Vec<u8>>> {
     let target = format!("{prefix}{name}");
-    if let Some(bytes) = files.get(&target) {
-        return Ok(Some(bytes.clone()));
-    }
-    if optional {
-        Ok(None)
-    } else {
-        fail(format!(
+    let Some(index) = entries.get(&target).copied() else {
+        if optional {
+            return Ok(None);
+        }
+        return fail(format!(
             "Cannot read catalog object {name}: No such file or directory"
-        ))
+        ));
+    };
+    let cursor = std::io::Cursor::new(bytes);
+    let mut archive = zip::ZipArchive::new(cursor).map_err(CatalogError::new)?;
+    let file = archive.by_index(index).map_err(CatalogError::new)?;
+    let mut out = Vec::new();
+    file.take((MAX_CATALOG + 1) as u64)
+        .read_to_end(&mut out)
+        .map_err(CatalogError::new)?;
+    if out.len() > MAX_CATALOG {
+        return fail("Catalog object exceeds size limit");
     }
+    let total = inflated.fetch_add(out.len(), std::sync::atomic::Ordering::SeqCst) + out.len();
+    if total > MAX_ARCHIVE_INFLATED {
+        return fail("Catalog archive exceeds the decompressed size limit");
+    }
+    Ok(Some(out))
 }
 
 fn stage(work: &Path, snapshot: &Snapshot) -> Result<()> {
@@ -897,4 +921,45 @@ fn tempfile_dir() -> Result<PathBuf> {
 #[allow(dead_code)]
 fn _arc() -> Arc<()> {
     Arc::new(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{archive_index, archive_lookup};
+    use std::io::{Cursor, Write};
+    use std::sync::atomic::AtomicUsize;
+    use zip::write::FileOptions;
+    use zip::ZipWriter;
+
+    #[test]
+    fn archive_index_skips_members_outside_the_prefix() {
+        let mut bytes = Cursor::new(Vec::new());
+        {
+            let mut writer = ZipWriter::new(&mut bytes);
+            let options = FileOptions::default();
+            writer
+                .start_file("repo-main/catalog/index.json", options)
+                .unwrap();
+            writer.write_all(br#"{"schema_version":6}"#).unwrap();
+            writer.start_file("other/readme.txt", options).unwrap();
+            writer.write_all(&[b'x'; 1024]).unwrap();
+            writer.finish().unwrap();
+        }
+        let payload = bytes.into_inner();
+        let entries = archive_index(&payload, "repo-main/catalog/").unwrap();
+        assert!(entries.contains_key("repo-main/catalog/index.json"));
+        assert!(!entries.contains_key("other/readme.txt"));
+        let inflated = AtomicUsize::new(0);
+        let body = archive_lookup(
+            &payload,
+            &entries,
+            "repo-main/catalog/",
+            "index.json",
+            false,
+            &inflated,
+        )
+        .unwrap()
+        .unwrap();
+        assert_eq!(body, br#"{"schema_version":6}"#);
+    }
 }

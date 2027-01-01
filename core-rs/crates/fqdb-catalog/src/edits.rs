@@ -430,6 +430,13 @@ pub(crate) fn validate_easytier(config: &Map<String, Value>) -> Result<()> {
     let Some(Value::Array(rows)) = config.get("bootstrap") else {
         return fail("至少需要一个组网入口。");
     };
+    for key in ["network_name", "network_secret"] {
+        if let Some(value) = config.get(key) {
+            if !single_line_text(value) {
+                return fail("公开网络名称和口令必须是单行文本。");
+            }
+        }
+    }
     if let Some(subnet) = config.get("ipv4_subnet") {
         validate_public_subnet(subnet)?;
     }
@@ -498,6 +505,17 @@ fn validate_public_subnet(value: &Value) -> Result<()> {
     Ok(())
 }
 
+fn single_line_text(value: &Value) -> bool {
+    let Some(text) = value.as_str() else {
+        return false;
+    };
+    if text.trim().is_empty() {
+        return false;
+    }
+    text.chars()
+        .all(|ch| ch == ' ' || (!ch.is_control() && !ch.is_whitespace() && !ch.is_ascii_control()))
+}
+
 fn manual_records(previous: &Map<String, Value>, paths: Vec<String>) -> Map<String, Value> {
     let mut records = previous.clone();
     for path in paths {
@@ -511,4 +529,30 @@ fn manual_records(previous: &Map<String, Value>, paths: Vec<String>) -> Map<Stri
         records.insert(path, Value::Object(record));
     }
     records
+}
+
+#[cfg(test)]
+mod tests {
+    use super::validate_easytier;
+    use serde_json::json;
+
+    #[test]
+    fn easytier_network_fields_must_be_single_line_text() {
+        let invalid = json!({
+            "schema_version": 1,
+            "bootstrap": ["tcp://127.0.0.1:11010"],
+            "network_name": 42,
+            "network_secret": "secret",
+            "ipv4_subnet": "10.20.0.0/16"
+        });
+        assert!(validate_easytier(invalid.as_object().unwrap()).is_err());
+        let valid = json!({
+            "schema_version": 1,
+            "bootstrap": ["tcp://127.0.0.1:11010"],
+            "network_name": "desk",
+            "network_secret": "secret",
+            "ipv4_subnet": "10.20.0.0/16"
+        });
+        assert!(validate_easytier(valid.as_object().unwrap()).is_ok());
+    }
 }

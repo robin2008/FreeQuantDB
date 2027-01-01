@@ -1,10 +1,13 @@
 """Java and Rust rebuild the same SQLite active index for one local package."""
 
 from datetime import date, datetime
+from concurrent.futures import ThreadPoolExecutor
 import hashlib
 import json
+import os
 from pathlib import Path
 import sqlite3
+import time
 
 import pyarrow as pa
 import pyarrow.parquet as pq
@@ -110,12 +113,16 @@ def _index(root: Path) -> dict:
         entries = connection.execute(
             "SELECT hash, scope, day, version FROM entries ORDER BY hash"
         ).fetchall()
+        verified = connection.execute(
+            "SELECT hash, verified_at, mtime_ns, size, sha256 FROM verified_versions ORDER BY hash"
+        ).fetchall()
     finally:
         connection.close()
     parquet = root / "data" / SCOPE / "2005" / "2005.parquet"
     return {
         "active": active,
         "entries": entries,
+        "verified": verified,
         "parquet": hashlib.sha256(parquet.read_bytes()).hexdigest(),
         "btmeta": sorted(path.name for path in root.rglob("*.btmeta")),
         "fastresume": sorted(path.name for path in root.rglob("*.fastresume")),
@@ -161,7 +168,10 @@ def test_rust_scan_reads_zstd_and_timestamp_columns(tmp_path, use_backend):
             {
                 "instrument": ["synthetic-a", "synthetic-b"],
                 "trading_date": pa.array(
-                    [datetime.fromisoformat(DAY), datetime.fromisoformat(DAY)],
+                    [
+                        datetime.fromisoformat("2005-01-04T01:00:00"),
+                        datetime.fromisoformat("2005-01-04T23:00:00"),
+                    ],
                     type=pa.timestamp("us"),
                 ),
                 "close": [1.0, 2.0],
@@ -199,10 +209,15 @@ def test_rust_scan_reads_zstd_and_timestamp_columns(tmp_path, use_backend):
         ),
         encoding="utf-8",
     )
-    scanned = _rust(use_backend, "catalog.scan_files", root=str(root), readonly=True)["value"]
+    scanned = _rust(use_backend, "catalog.scan_files", root=str(root), readonly=False)["value"]
     package = scanned["packages"][0]
     assert package["local_status"] == "available"
     assert package["observed"]["data_days"] == 1
+    index = json.loads((catalog / "index.json").read_text(encoding="utf-8"))
+    index["archive_timezone"] = "Asia/Shanghai"
+    (catalog / "index.json").write_text(json.dumps(index), encoding="utf-8")
+    rescanned = _rust(use_backend, "catalog.scan_files", root=str(root), readonly=True)["value"]
+    assert rescanned["packages"][0]["observed"]["data_days"] == 2
     assert package["coverage_status"] == "verified"
 
 
@@ -220,6 +235,7 @@ def test_rust_range_and_child_scope_filters(tmp_path, use_backend):
         "fields": ["instrument", "trading_date", "close"],
         "instrument_column": "instrument",
         "time_column": "trading_date",
+        "provided_range": {"start_date": "2005-01-01", "end_date": "2005-12-31"},
     }
     (parent / "index.json").write_text(json.dumps(body), encoding="utf-8")
     (child / "index.json").write_text(json.dumps(body), encoding="utf-8")
@@ -244,6 +260,12 @@ def test_rust_range_and_child_scope_filters(tmp_path, use_backend):
         encoding="utf-8",
     )
     (child / "2005" / "2005.parquet.json").write_text(json.dumps(package), encoding="utf-8")
+    scanned = _rust(use_backend, "catalog.scan_files", root=str(root), scope=SCOPE, readonly=True)["value"]
+    assert [row["path"] for row in scanned["packages"]] == [
+        f"{SCOPE}/2005/2005.parquet.json",
+        f"{SCOPE}/2006/2006.parquet.json",
+    ]
+    (parent / "2006" / "2006.parquet.json").write_text("{", encoding="utf-8")
     ranged = _rust(
         use_backend,
         "catalog.read_range",
@@ -253,11 +275,6 @@ def test_rust_range_and_child_scope_filters(tmp_path, use_backend):
         end="2005-12-31",
     )["value"]
     assert [row["path"] for row in ranged[1]] == [f"{SCOPE}/2005/2005.parquet.json"]
-    scanned = _rust(use_backend, "catalog.scan_files", root=str(root), scope=SCOPE, readonly=True)["value"]
-    assert [row["path"] for row in scanned["packages"]] == [
-        f"{SCOPE}/2005/2005.parquet.json",
-        f"{SCOPE}/2006/2006.parquet.json",
-    ]
 
 
 def test_magnet_only_package_is_not_marked_verified(tmp_path, use_backend):
@@ -334,6 +351,7 @@ def test_ordinary_update_keeps_the_previous_history_file(tmp_path, use_backend):
     _adopt(use_backend, "rust", root)
     before = _index(root)
     data = root / "data" / SCOPE / "2005" / "2005.parquet"
+    replacement = data.with_suffix(".parquet.next")
     pq.write_table(
         pa.table(
             {
@@ -342,8 +360,9 @@ def test_ordinary_update_keeps_the_previous_history_file(tmp_path, use_backend):
                 "close": [8.0, 9.0],
             }
         ),
-        data,
+        replacement,
     )
+    os.replace(replacement, data)
     descriptor = root / "catalog" / SCOPE / "2005" / "2005.parquet.json"
     body = json.loads(descriptor.read_text(encoding="utf-8"))
     body["sha256"] = hashlib.sha256(data.read_bytes()).hexdigest()
@@ -354,8 +373,98 @@ def test_ordinary_update_keeps_the_previous_history_file(tmp_path, use_backend):
     assert after["active"][0][2] != before["active"][0][2]
     assert len(after["entries"]) == 2
     old_hash = before["active"][0][2]
-    assert (root / ".state/history" / old_hash / "2005.parquet").exists()
+    history = root / ".state/history" / old_hash / "2005.parquet"
+    assert history.exists()
+    assert hashlib.sha256(history.read_bytes()).hexdigest() == before["verified"][0][4]
     assert data.exists()
+
+
+def test_rejected_payload_keeps_the_previous_history(tmp_path, use_backend):
+    root = tmp_path / "rejected"
+    _write_fixture(root)
+    descriptor = root / "catalog" / SCOPE / "2005" / "2005.parquet.json"
+    body = json.loads(descriptor.read_text(encoding="utf-8"))
+    body["magnet"] = "magnet:?xt=urn:btih:" + "cd" * 20
+    descriptor.write_text(json.dumps(body), encoding="utf-8")
+    _adopt(use_backend, "rust", root)
+    before = _index(root)
+    identity = before["active"][0][2]
+    history = root / ".state/history" / identity / "2005.parquet"
+    original = hashlib.sha256(history.read_bytes()).hexdigest()
+    data = root / "data" / SCOPE / "2005" / "2005.parquet"
+    replacement = data.with_suffix(".parquet.next")
+    replacement.write_bytes(data.read_bytes() + b"changed")
+    os.replace(replacement, data)
+    _adopt(use_backend, "rust", root)
+    assert history.exists()
+    assert hashlib.sha256(history.read_bytes()).hexdigest() == original
+
+
+def test_concurrent_scans_keep_the_newer_package_active(tmp_path, use_backend):
+    root = tmp_path / "concurrent"
+    _write_fixture(root)
+    _adopt(use_backend, "rust", root)
+    data = root / "data" / SCOPE / "2005" / "2005.parquet"
+    replacement = data.with_suffix(".parquet.next")
+    pq.write_table(
+        pa.table(
+            {
+                "instrument": ["synthetic-a", "synthetic-b"],
+                "trading_date": [date.fromisoformat(DAY)] * 2,
+                "close": [3.0, 4.0],
+            }
+        ),
+        replacement,
+    )
+    os.replace(replacement, data)
+    descriptor = root / "catalog" / SCOPE / "2005" / "2005.parquet.json"
+    body = json.loads(descriptor.read_text(encoding="utf-8"))
+    body["sha256"] = hashlib.sha256(data.read_bytes()).hexdigest()
+    body["size_bytes"] = data.stat().st_size
+    descriptor.write_text(json.dumps(body), encoding="utf-8")
+
+    script = (
+        "from fqdb.backend import spring\n"
+        f"spring.manage('package.adopt_batch', {{'root': {str(root)!r}}})\n"
+    )
+
+    def _adopt_process():
+        env = os.environ.copy()
+        env["FQDB_BACKEND"] = "rust"
+        env["FQDB_AUTOSTART"] = "0"
+        completed = __import__("subprocess").run(
+            [__import__("sys").executable, "-c", script],
+            env=env,
+            check=False,
+            capture_output=True,
+            text=True,
+        )
+        assert completed.returncode == 0, completed.stderr
+
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        list(pool.map(lambda _: _adopt_process(), range(2)))
+    active = _index(root)["active"][0][2]
+    assert active == "sha256-" + body["sha256"]
+
+
+def test_slow_startup_adoption_still_serves_health(tmp_path, use_backend):
+    from workbench_http import Resident
+
+    root = tmp_path / "slow"
+    _write_fixture(root)
+    delay = root / ".state/catalog"
+    delay.mkdir(parents=True, exist_ok=True)
+    (delay / "adopt-delay").write_text("1", encoding="utf-8")
+    use_backend("rust")
+    started = time.monotonic()
+    owner = Resident(Config(root))
+    try:
+        endpoint = owner.client.ensure()
+        assert endpoint["url"]
+        assert time.monotonic() - started < 20
+    finally:
+        owner.close()
+        _reset_core()
 
 
 def test_magnet_only_refresh_does_not_drop_an_adopted_package(tmp_path, use_backend):
@@ -384,3 +493,36 @@ def test_failed_verification_invalidates_the_active_row(tmp_path, use_backend):
     descriptor.write_text(json.dumps(body), encoding="utf-8")
     _adopt(use_backend, "rust", root)
     assert _index(root)["active"] == []
+
+
+def test_catalog_location_rejects_a_missing_hostname(use_backend):
+    with pytest.raises(Exception):
+        _rust(use_backend, "catalog.location", source="https://:443/index.json")
+    located = _rust(use_backend, "catalog.location", source="https://[::1]/catalog/index.json")
+    assert located in ("https://[::1]/catalog", {"value": "https://[::1]/catalog"})
+
+
+def test_easytier_import_rejects_non_text_network_name(tmp_path, use_backend):
+    root = tmp_path / "easytier"
+    Config(root)
+    source = tmp_path / "easytier.json"
+    source.write_text(
+        json.dumps(
+            {
+                "schema_version": 1,
+                "bootstrap": ["tcp://127.0.0.1:11010"],
+                "network_name": 42,
+                "network_secret": "secret",
+                "ipv4_subnet": "10.20.0.0/16",
+            }
+        ),
+        encoding="utf-8",
+    )
+    with pytest.raises(Exception):
+        _rust(
+            use_backend,
+            "catalog.import_files",
+            root=str(root),
+            source=str(source),
+        )
+    assert not (root / "catalog" / "easytier.json").exists()

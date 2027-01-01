@@ -55,6 +55,7 @@ struct Shared {
     published: Mutex<Option<Vec<u8>>>,
     guard: Mutex<WorkerRoot>,
     shutdown: watch::Sender<bool>,
+    adopt_stop: AtomicBool,
 }
 
 pub fn run_service(config: GatewayConfig) -> Result<(), String> {
@@ -102,10 +103,13 @@ async fn run_service_async(config: GatewayConfig) -> Result<(), String> {
         published: Mutex::new(None),
         guard: Mutex::new(WorkerRoot::new(&root).map_err(|e| e.to_string())?),
         shutdown,
+        adopt_stop: AtomicBool::new(false),
     });
     publish(&shared, &token)?;
-    let adopt_root = shared.root.clone();
-    let _ = tokio::task::spawn_blocking(move || fqdb_catalog::adopt_root(&adopt_root)).await;
+    let adopt_shared = Arc::clone(&shared);
+    let adoption = tokio::task::spawn_blocking(move || {
+        let _ = fqdb_catalog::adopt_root_until(&adopt_shared.root, &adopt_shared.adopt_stop);
+    });
 
     let app = Router::new()
         .fallback(any(dispatch))
@@ -148,6 +152,8 @@ async fn run_service_async(config: GatewayConfig) -> Result<(), String> {
     let drain = async { while connections.join_next().await.is_some() {} };
     let _ = tokio::time::timeout(SHUTDOWN_DRAIN, drain).await;
     connections.abort_all();
+    shared.adopt_stop.store(true, Ordering::SeqCst);
+    let _ = tokio::time::timeout(Duration::from_secs(5), adoption).await;
     withdraw(&shared);
     match fatal {
         Some(error) => Err(format!("Public gateway listener failed: {error}")),

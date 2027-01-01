@@ -349,6 +349,7 @@ dependencies = [
  "tempfile",
  "thiserror",
  "ureq",
+ "url",
  "zip",
 ]
 
