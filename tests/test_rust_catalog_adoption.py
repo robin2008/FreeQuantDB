@@ -312,6 +312,67 @@ def test_replacement_content_gets_a_new_version_slot(tmp_path, use_backend):
     assert len({row[3] for row in rust_index["entries"]}) == 2
 
 
+def test_readoption_is_idempotent_and_keeps_the_same_slot(tmp_path, use_backend):
+    java_root = tmp_path / "java"
+    rust_root = tmp_path / "rust"
+    _write_fixture(java_root)
+    _write_fixture(rust_root)
+    _adopt(use_backend, "java", java_root)
+    _adopt(use_backend, "rust", rust_root)
+    first_java = _index(java_root)
+    first_rust = _index(rust_root)
+    _adopt(use_backend, "java", java_root)
+    _adopt(use_backend, "rust", rust_root)
+    assert _index(java_root) == first_java
+    assert _index(rust_root) == first_rust
+    assert first_java["entries"] == first_rust["entries"]
+
+
+def test_ordinary_update_keeps_the_previous_history_file(tmp_path, use_backend):
+    root = tmp_path / "update"
+    _write_fixture(root)
+    _adopt(use_backend, "rust", root)
+    before = _index(root)
+    data = root / "data" / SCOPE / "2005" / "2005.parquet"
+    pq.write_table(
+        pa.table(
+            {
+                "instrument": ["synthetic-a", "synthetic-b"],
+                "trading_date": [date.fromisoformat(DAY)] * 2,
+                "close": [8.0, 9.0],
+            }
+        ),
+        data,
+    )
+    descriptor = root / "catalog" / SCOPE / "2005" / "2005.parquet.json"
+    body = json.loads(descriptor.read_text(encoding="utf-8"))
+    body["sha256"] = hashlib.sha256(data.read_bytes()).hexdigest()
+    body["size_bytes"] = data.stat().st_size
+    descriptor.write_text(json.dumps(body), encoding="utf-8")
+    _adopt(use_backend, "rust", root)
+    after = _index(root)
+    assert after["active"][0][2] != before["active"][0][2]
+    assert len(after["entries"]) == 2
+    old_hash = before["active"][0][2]
+    assert (root / ".state/history" / old_hash / "2005.parquet").exists()
+    assert data.exists()
+
+
+def test_magnet_only_refresh_does_not_drop_an_adopted_package(tmp_path, use_backend):
+    root = tmp_path / "published"
+    _write_fixture(root)
+    _adopt(use_backend, "rust", root)
+    before = _index(root)
+    descriptor = root / "catalog" / SCOPE / "2005" / "2005.parquet.json"
+    body = json.loads(descriptor.read_text(encoding="utf-8"))
+    body.pop("sha256")
+    body["magnet"] = "magnet:?xt=urn:btih:" + "ab" * 20
+    descriptor.write_text(json.dumps(body), encoding="utf-8")
+    _adopt(use_backend, "rust", root)
+    assert _index(root)["active"] == before["active"]
+    assert (root / "data" / SCOPE / "2005" / "2005.parquet").exists()
+
+
 def test_failed_verification_invalidates_the_active_row(tmp_path, use_backend):
     root = tmp_path / "invalid"
     _write_fixture(root)

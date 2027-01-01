@@ -78,7 +78,8 @@ fn adopt_one(root: &Path, package: &Value) -> Result<&'static str> {
     }
     if magnet.is_some() && sha.is_none() {
         // Magnet parsing stays syntactic. Without a payload digest or torrent
-        // metadata, the package cannot be recorded as verified.
+        // metadata, the package cannot be newly recorded as verified. An
+        // already published identity stays in place.
         let _ = crate::magnet::parse_uri(magnet.unwrap())?;
         return Ok("skipped");
     }
@@ -87,6 +88,9 @@ fn adopt_one(root: &Path, package: &Value) -> Result<&'static str> {
     } else {
         format!("sha256-{}", file_sha256(&path)?)
     };
+    if cache_valid(root, scope, &day, &storage_hint, sha.as_deref(), &path)? {
+        return Ok("adopted");
+    }
     let history = checked(
         root,
         &format!(
@@ -97,11 +101,21 @@ fn adopt_one(root: &Path, package: &Value) -> Result<&'static str> {
     if let Some(parent) = history.parent() {
         fs::create_dir_all(parent)?;
     }
+    let current_digest = file_sha256(&path)?;
+    if history.exists() {
+        let history_digest = file_sha256(&history)?;
+        if history_digest != current_digest {
+            fs::remove_file(&history)?;
+        }
+    }
     if !history.exists() && fs::hard_link(&path, &history).is_err() {
         fs::copy(&path, &history)?;
     }
     if !history.is_file() {
         return fail("Adopted package history file was not installed");
+    }
+    if file_sha256(&history)? != current_digest {
+        return fail("Adopted package history file does not match the local payload");
     }
     let digest = file_sha256(&history)?;
     let Some((size, mtime)) = stamp_file(&history) else {
@@ -110,7 +124,12 @@ fn adopt_one(root: &Path, package: &Value) -> Result<&'static str> {
     };
     if let Some(expected) = &sha {
         if expected != &digest {
-            invalidate_active(root, scope, &day)?;
+            let identity = if let Some(magnet) = magnet {
+                crate::magnet::parse_uri(magnet)?.1
+            } else {
+                format!("sha256-{digest}")
+            };
+            invalidate_active_hash(root, scope, &day, Some(&identity))?;
             return Ok("invalid");
         }
     }
@@ -151,21 +170,24 @@ fn adopt_one(root: &Path, package: &Value) -> Result<&'static str> {
     );
     body.insert("schema_version".into(), json!(2));
     body.insert("format_version".into(), json!(2));
-    body.insert("version".into(), json!(1));
     let db = root.join(".state/state/index.sqlite3");
     let mut connection = Connection::open(db)?;
     let slot = version_slot(&connection, scope, &day, &storage)?;
+    body.insert("version".into(), json!(slot.abs()));
+    let activate = should_activate(&connection, scope, &day, slot)?;
     let transaction = connection.transaction()?;
     transaction.execute(
         "INSERT INTO entries(hash,scope,day,version,body) VALUES(?1,?2,?3,?4,?5)
          ON CONFLICT(hash) DO UPDATE SET scope=excluded.scope, day=excluded.day, version=excluded.version, body=excluded.body",
         rusqlite::params![storage, scope, day, slot, serde_json::to_string(&body)?],
     )?;
-    transaction.execute(
-        "INSERT INTO active(scope,day,hash,verified_at,mtime_ns,size) VALUES(?1,?2,?3,?4,?5,?6)
-         ON CONFLICT(scope,day) DO UPDATE SET hash=excluded.hash, verified_at=excluded.verified_at, mtime_ns=excluded.mtime_ns, size=excluded.size",
-        rusqlite::params![scope, day, storage, "adopted", mtime, size as i64],
-    )?;
+    if activate {
+        transaction.execute(
+            "INSERT INTO active(scope,day,hash,verified_at,mtime_ns,size) VALUES(?1,?2,?3,?4,?5,?6)
+             ON CONFLICT(scope,day) DO UPDATE SET hash=excluded.hash, verified_at=excluded.verified_at, mtime_ns=excluded.mtime_ns, size=excluded.size",
+            rusqlite::params![scope, day, storage, "adopted", mtime, size as i64],
+        )?;
+    }
     transaction.execute(
         "INSERT INTO verified_versions(hash,verified_at,mtime_ns,size,sha256) VALUES(?1,?2,?3,?4,?5)
          ON CONFLICT(hash) DO UPDATE SET verified_at=excluded.verified_at, mtime_ns=excluded.mtime_ns, size=excluded.size, sha256=excluded.sha256",
@@ -199,6 +221,74 @@ fn file_sha256(path: &Path) -> Result<String> {
         }))
 }
 
+fn cache_valid(
+    root: &Path,
+    scope: &str,
+    day: &str,
+    hash: &str,
+    expected_sha: Option<&str>,
+    path: &Path,
+) -> Result<bool> {
+    let db = root.join(".state/state/index.sqlite3");
+    if !db.exists() {
+        return Ok(false);
+    }
+    let Some((size, mtime)) = stamp_file(path) else {
+        return Ok(false);
+    };
+    let connection = Connection::open(db)?;
+    let active: Option<(String, i64, i64)> = connection
+        .query_row(
+            "SELECT hash, size, mtime_ns FROM active WHERE scope=?1 AND day=?2",
+            rusqlite::params![scope, day],
+            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+        )
+        .optional()?;
+    let Some((active_hash, active_size, active_mtime)) = active else {
+        return Ok(false);
+    };
+    if active_hash != hash || active_size != size as i64 || active_mtime != mtime {
+        return Ok(false);
+    }
+    if let Some(expected) = expected_sha {
+        let stored: Option<String> = connection
+            .query_row(
+                "SELECT sha256 FROM verified_versions WHERE hash=?1",
+                [hash],
+                |row| row.get(0),
+            )
+            .optional()?;
+        if stored.as_deref() != Some(expected) {
+            return Ok(false);
+        }
+    }
+    let history = root
+        .join(".state/history")
+        .join(hash)
+        .join(path.file_name().unwrap_or_default());
+    Ok(stamp_file(&history) == Some((size, mtime)))
+}
+
+fn should_activate(connection: &Connection, scope: &str, day: &str, slot: i64) -> Result<bool> {
+    let current: Option<i64> = connection
+        .query_row(
+            "SELECT entries.version FROM active JOIN entries ON entries.hash=active.hash
+             WHERE active.scope=?1 AND active.day=?2",
+            rusqlite::params![scope, day],
+            |row| row.get(0),
+        )
+        .optional()?;
+    Ok(current.is_none_or(|previous| compare_slot(previous, slot) <= 0))
+}
+
+fn compare_slot(left: i64, right: i64) -> i64 {
+    match left.abs().cmp(&right.abs()) {
+        std::cmp::Ordering::Less => -1,
+        std::cmp::Ordering::Greater => 1,
+        std::cmp::Ordering::Equal => (left < 0) as i64 - (right < 0) as i64,
+    }
+}
+
 fn version_slot(connection: &Connection, scope: &str, day: &str, hash: &str) -> Result<i64> {
     let existing: Option<i64> = connection
         .query_row("SELECT version FROM entries WHERE hash=?1", [hash], |row| {
@@ -217,15 +307,29 @@ fn version_slot(connection: &Connection, scope: &str, day: &str, hash: &str) -> 
 }
 
 fn invalidate_active(root: &Path, scope: &str, day: &str) -> Result<()> {
+    invalidate_active_hash(root, scope, day, None)
+}
+
+fn invalidate_active_hash(root: &Path, scope: &str, day: &str, hash: Option<&str>) -> Result<()> {
     let db = root.join(".state/state/index.sqlite3");
     if !db.exists() {
         return Ok(());
     }
     let connection = Connection::open(db)?;
-    connection.execute(
-        "DELETE FROM active WHERE scope=?1 AND day=?2",
-        rusqlite::params![scope, day],
-    )?;
+    match hash {
+        Some(hash) => {
+            connection.execute(
+                "DELETE FROM active WHERE scope=?1 AND day=?2 AND hash=?3",
+                rusqlite::params![scope, day, hash],
+            )?;
+        }
+        None => {
+            connection.execute(
+                "DELETE FROM active WHERE scope=?1 AND day=?2",
+                rusqlite::params![scope, day],
+            )?;
+        }
+    }
     Ok(())
 }
 

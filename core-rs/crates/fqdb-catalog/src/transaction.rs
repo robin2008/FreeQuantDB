@@ -2,8 +2,9 @@ use std::collections::BTreeMap;
 use std::fs;
 use std::path::Path;
 
+use crate::json::MAX_CATALOG;
 use base64::Engine;
-use fqdb_store::{write_atomic, RootFileLock};
+use fqdb_store::{sync_parent, write_atomic, RootFileLock};
 use serde_json::{json, Map, Value};
 
 use crate::error::{fail, Result};
@@ -39,6 +40,9 @@ pub fn recover(root: &Path) -> Result<()> {
                 let bytes = base64::engine::general_purpose::STANDARD
                     .decode(text)
                     .map_err(crate::error::CatalogError::new)?;
+                if bytes.len() > MAX_CATALOG {
+                    return fail("Catalog descriptor exceeds the supported size");
+                }
                 if let Some(parent) = target.parent() {
                     fs::create_dir_all(parent)?;
                 }
@@ -53,6 +57,9 @@ pub fn recover(root: &Path) -> Result<()> {
                 let bytes = base64::engine::general_purpose::STANDARD
                     .decode(text)
                     .map_err(crate::error::CatalogError::new)?;
+                if bytes.len() > MAX_CATALOG * 16 {
+                    return fail("Missing or oversized catalog journal");
+                }
                 write_atomic(&sync, &bytes, false)?;
             }
             _ => {
@@ -60,7 +67,8 @@ pub fn recover(root: &Path) -> Result<()> {
             }
         }
     }
-    fs::remove_file(journal)?;
+    fs::remove_file(&journal)?;
+    sync_parent(&journal)?;
     Ok(())
 }
 
@@ -82,7 +90,7 @@ pub fn apply(
     for name in contents.keys() {
         let target = checked(root, &format!("catalog/{name}"))?;
         if target.exists() {
-            let bytes = fs::read(&target)?;
+            let bytes = read_bounded(&target, MAX_CATALOG)?;
             files.insert(
                 name.clone(),
                 json!(base64::engine::general_purpose::STANDARD.encode(bytes)),
@@ -93,7 +101,10 @@ pub fn apply(
     }
     let sync_path = state.join("sync.json");
     let sync_backup = if records.is_some() && sync_path.exists() {
-        Some(base64::engine::general_purpose::STANDARD.encode(fs::read(&sync_path)?))
+        Some(
+            base64::engine::general_purpose::STANDARD
+                .encode(read_bounded(&sync_path, MAX_CATALOG * 16)?),
+        )
     } else {
         None
     };
@@ -102,7 +113,7 @@ pub fn apply(
         "restore_sync": records.is_some(),
         "sync": sync_backup,
     });
-    write_atomic(&journal_path, &serde_json::to_vec(&journal)?, false)?;
+    write_atomic(&journal_path, &serde_json::to_vec(&journal)?, true)?;
     let commit = (|| {
         for (name, bytes) in contents {
             let target = checked(root, &format!("catalog/{name}"))?;
@@ -126,12 +137,24 @@ pub fn apply(
             )?;
         }
         fs::remove_file(&journal_path)?;
+        sync_parent(&journal_path)?;
         Ok(())
     })();
     if commit.is_err() {
-        let _ = recover(root);
+        recover(root)?;
     }
     commit
+}
+
+fn read_bounded(path: &Path, limit: usize) -> Result<Vec<u8>> {
+    use std::io::Read;
+    let file = fs::File::open(path)?;
+    let mut bytes = Vec::new();
+    file.take((limit + 1) as u64).read_to_end(&mut bytes)?;
+    if bytes.len() > limit {
+        return fail("Catalog descriptor exceeds the supported size");
+    }
+    Ok(bytes)
 }
 
 fn remove_file(path: &Path) -> Result<()> {
@@ -139,5 +162,73 @@ fn remove_file(path: &Path) -> Result<()> {
         Ok(()) => Ok(()),
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
         Err(error) => Err(error.into()),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::collections::BTreeMap;
+
+    #[test]
+    fn interrupted_catalog_write_recovers_previous_files() {
+        let root = tempfile::tempdir().unwrap();
+        let catalog = root.path().join("catalog/demo");
+        fs::create_dir_all(&catalog).unwrap();
+        fs::write(catalog.join("index.json"), br#"{"schema_version":6}"#).unwrap();
+        let state = root.path().join(".state/catalog");
+        fs::create_dir_all(&state).unwrap();
+        let journal = json!({
+            "files": {
+                "demo/index.json": base64::engine::general_purpose::STANDARD.encode(br#"{"schema_version":6}"#),
+                "demo/2005/2005.parquet.json": null
+            },
+            "restore_sync": true,
+            "sync": base64::engine::general_purpose::STANDARD.encode(br#"{"files":{}}"#)
+        });
+        fs::write(
+            state.join("transaction.json"),
+            serde_json::to_vec(&journal).unwrap(),
+        )
+        .unwrap();
+        fs::write(catalog.join("index.json"), br#"{"schema_version":0}"#).unwrap();
+        fs::create_dir_all(catalog.join("2005")).unwrap();
+        fs::write(catalog.join("2005/2005.parquet.json"), b"partial").unwrap();
+        fs::write(state.join("sync.json"), br#"{"files":{"partial":true}}"#).unwrap();
+
+        recover(root.path()).unwrap();
+
+        assert_eq!(
+            fs::read(catalog.join("index.json")).unwrap(),
+            br#"{"schema_version":6}"#
+        );
+        assert!(!catalog.join("2005/2005.parquet.json").exists());
+        assert_eq!(
+            fs::read(state.join("sync.json")).unwrap(),
+            br#"{"files":{}}"#
+        );
+        assert!(!state.join("transaction.json").exists());
+    }
+
+    #[test]
+    fn successful_apply_leaves_no_journal_and_replaces_the_descriptor() {
+        let root = tempfile::tempdir().unwrap();
+        fs::create_dir_all(root.path().join("catalog/demo")).unwrap();
+        fs::write(
+            root.path().join("catalog/demo/index.json"),
+            br#"{"schema_version":6,"name":"old"}"#,
+        )
+        .unwrap();
+        let mut changes = BTreeMap::new();
+        changes.insert(
+            "demo/index.json".into(),
+            Some(br#"{"schema_version":6,"name":"new"}"#.to_vec()),
+        );
+        apply(root.path(), &changes, None).unwrap();
+        assert_eq!(
+            fs::read(root.path().join("catalog/demo/index.json")).unwrap(),
+            br#"{"schema_version":6,"name":"new"}"#
+        );
+        assert!(!root.path().join(".state/catalog/transaction.json").exists());
     }
 }

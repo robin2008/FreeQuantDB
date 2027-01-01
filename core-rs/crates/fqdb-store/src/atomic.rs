@@ -18,6 +18,9 @@ pub fn write_atomic(path: &Path, bytes: &[u8], immutable: bool) -> Result<(), St
         } else {
             fs::rename(&temporary, path)?;
         }
+        if let Some(parent) = path.parent() {
+            sync_directory(parent)?;
+        }
         Ok(())
     })();
     let _ = fs::remove_file(&temporary);
@@ -26,6 +29,25 @@ pub fn write_atomic(path: &Path, bytes: &[u8], immutable: bool) -> Result<(), St
         Err(error) if immutable && error.kind() == std::io::ErrorKind::AlreadyExists => Ok(()),
         Err(error) => Err(error.into()),
     }
+}
+
+fn sync_directory(path: &Path) -> std::io::Result<()> {
+    #[cfg(unix)]
+    {
+        fs::File::open(path)?.sync_all()?;
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = path;
+    }
+    Ok(())
+}
+
+pub fn sync_parent(path: &Path) -> Result<(), StoreError> {
+    if let Some(parent) = path.parent() {
+        sync_directory(parent)?;
+    }
+    Ok(())
 }
 
 fn tempfile_in(path: &Path) -> Result<std::path::PathBuf, StoreError> {

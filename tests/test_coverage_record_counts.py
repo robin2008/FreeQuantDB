@@ -103,7 +103,12 @@ def test_calendar_sums_published_daily_counts_without_reading_parquet_rows(data_
         ]
         assert "path" not in body["days"][0]
         main = refreshed_summary(client)
-        assert main["datasets"][0]["coverage_timeline"]["year"] == [{"period": "2025", "status": None}]
+        expected_years = [{"period": "2025", "status": None}]
+        expected_years.extend(
+            {"period": str(year), "status": "no_data"}
+            for year in range(2026, date.today().year)
+        )
+        assert main["datasets"][0]["coverage_timeline"]["year"] == expected_years
         catalog.write_package(scope, "20250301", daily_descriptor | {"magnet": "magnet:?xt=urn:btih:" + "a" * 40})
         body = checked_calendar(client, params | {"month": 3})
         year = next(y for y in body["years"] if y["period"] == "2025")
