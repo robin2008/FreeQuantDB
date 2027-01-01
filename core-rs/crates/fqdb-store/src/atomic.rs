@@ -6,7 +6,7 @@ use crate::error::StoreError;
 
 pub fn write_atomic(path: &Path, bytes: &[u8], immutable: bool) -> Result<(), StoreError> {
     if let Some(parent) = path.parent() {
-        fs::create_dir_all(parent)?;
+        create_dir_all_durable(parent)?;
     }
     let temporary = tempfile_in(path)?;
     let write_result: std::io::Result<()> = (|| {
@@ -18,6 +18,9 @@ pub fn write_atomic(path: &Path, bytes: &[u8], immutable: bool) -> Result<(), St
         } else {
             fs::rename(&temporary, path)?;
         }
+        if let Some(parent) = path.parent() {
+            sync_directory(parent)?;
+        }
         Ok(())
     })();
     let _ = fs::remove_file(&temporary);
@@ -26,6 +29,51 @@ pub fn write_atomic(path: &Path, bytes: &[u8], immutable: bool) -> Result<(), St
         Err(error) if immutable && error.kind() == std::io::ErrorKind::AlreadyExists => Ok(()),
         Err(error) => Err(error.into()),
     }
+}
+
+fn sync_directory(path: &Path) -> std::io::Result<()> {
+    #[cfg(unix)]
+    {
+        let directory = if path.as_os_str().is_empty() {
+            Path::new(".")
+        } else {
+            path
+        };
+        fs::File::open(directory)?.sync_all()?;
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = path;
+    }
+    Ok(())
+}
+
+pub fn create_dir_all_durable(path: &Path) -> Result<(), StoreError> {
+    if path.as_os_str().is_empty() || path.exists() {
+        return Ok(());
+    }
+    let mut missing = Vec::new();
+    let mut current = path.to_path_buf();
+    while !current.as_os_str().is_empty() && !current.exists() {
+        missing.push(current.clone());
+        if !current.pop() {
+            break;
+        }
+    }
+    fs::create_dir_all(path)?;
+    for directory in missing.into_iter().rev() {
+        if let Some(parent) = directory.parent() {
+            sync_directory(parent)?;
+        }
+    }
+    Ok(())
+}
+
+pub fn sync_parent(path: &Path) -> Result<(), StoreError> {
+    if let Some(parent) = path.parent() {
+        sync_directory(parent)?;
+    }
+    Ok(())
 }
 
 fn tempfile_in(path: &Path) -> Result<std::path::PathBuf, StoreError> {
@@ -61,4 +109,15 @@ fn now_nanos() -> u128 {
 
 pub fn create_immutable(path: &Path, bytes: &[u8]) -> Result<(), StoreError> {
     write_atomic(path, bytes, true)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::sync_directory;
+    use std::path::Path;
+
+    #[test]
+    fn empty_parent_directory_syncs_the_current_directory() {
+        sync_directory(Path::new("")).unwrap();
+    }
 }

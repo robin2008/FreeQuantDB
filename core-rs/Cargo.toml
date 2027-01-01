@@ -1,5 +1,5 @@
 [workspace]
-members = ["crates/fqdb-store", "crates/fqdb-gateway", "crates/fqdb-core"]
+members = ["crates/fqdb-store", "crates/fqdb-catalog", "crates/fqdb-gateway", "crates/fqdb-core"]
 resolver = "2"
 
 [workspace.package]
@@ -10,7 +10,12 @@ publish = false
 
 [workspace.dependencies]
 fqdb-store = { path = "crates/fqdb-store" }
+fqdb-catalog = { path = "crates/fqdb-catalog" }
 fqdb-gateway = { path = "crates/fqdb-gateway" }
+chrono = { version = "0.4", default-features = false, features = ["clock", "std"] }
+ureq = { version = "2", default-features = false, features = ["tls"] }
+parquet = { version = "54", default-features = false, features = ["snap", "zstd"] }
+zip = { version = "=0.6.6", default-features = false, features = ["deflate"] }
 base64 = "0.22"
 getrandom = "0.2"
 sha2 = "0.10"

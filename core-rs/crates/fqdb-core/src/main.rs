@@ -4,6 +4,7 @@ use std::process::{Command, Stdio};
 use std::thread;
 use std::time::{Duration, Instant};
 
+use fqdb_catalog::handle as handle_catalog;
 use fqdb_gateway::{locate_frontend, prepare_root, run_service, service_root, GatewayConfig};
 use fqdb_store::{handle_management, RootFileLock, StoreError};
 use serde_json::{json, Value};
@@ -119,7 +120,15 @@ fn management(request: &Value) -> Value {
         "worker.endpoint" => worker_endpoint(args),
         "worker.start" => worker_start(args),
         "worker.alive" => Ok(json!(pid_alive(args))),
-        _ => handle_management(operation, args),
+        _ => {
+            if let Some(result) = handle_catalog(operation, args) {
+                return match result {
+                    Ok(result) => json!({"result": result}),
+                    Err(error) => json!({"error": error.to_string()}),
+                };
+            }
+            handle_management(operation, args)
+        }
     };
     match result {
         Ok(result) => json!({"result": result}),

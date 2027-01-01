@@ -10,6 +10,7 @@ mod settings;
 mod sqlite;
 mod worker;
 
+pub use atomic::{create_dir_all_durable, sync_parent, write_atomic};
 pub use error::StoreError;
 pub use lock::RootFileLock;
 pub use root::handle as handle_management;

@@ -11,8 +11,8 @@ from fqdb.config import Config
 from workbench_http import Resident
 
 
-IMPLEMENTED = ("java-http", "java-stdin", "rust-http")
-RESERVED = ("rust-stdin",)
+IMPLEMENTED = ("java-http", "java-stdin", "rust-http", "rust-stdin")
+RESERVED = ()
 
 
 def selected_backends():
@@ -53,6 +53,8 @@ class JavaHttpBackend:
 
     def close(self):
         self.owner.close()
+        if getattr(self, "_restore_runtime", False):
+            _restore_runtime()
 
 
 class JavaStdinBackend:
@@ -66,30 +68,58 @@ class JavaStdinBackend:
         return manage(operation, args or {})
 
     def close(self):
-        # The SDK owns one process-wide CoreProcess. Closing it would mark the
-        # interpreter as stopping and break later tests in the same session.
-        return
+        # Restore the process-wide backend after a contract case. Reset the
+        # CoreProcess so later tests do not inherit a stopped or foreign runtime.
+        if getattr(self, "_restore_runtime", False):
+            _restore_runtime()
+
+
+_UNSET = object()
+_PREVIOUS_BACKEND = _UNSET
+
+
+def _reset_core():
+    from fqdb.backend import spring
+
+    spring.core.close()
+    spring.core.after_fork()
 
 
 def _select_runtime(name):
-    from fqdb.backend import spring
+    global _PREVIOUS_BACKEND
 
-    desired = "rust" if name == "rust-http" else "java"
-    current = selected_backend()
-    if current != desired:
-        spring.core.close()
-        spring.core.after_fork()
+    desired = "rust" if name in {"rust-http", "rust-stdin"} else "java"
+    if _PREVIOUS_BACKEND is _UNSET:
+        _PREVIOUS_BACKEND = os.environ.get("FQDB_BACKEND", _UNSET)
+    if selected_backend() != desired:
+        _reset_core()
     os.environ["FQDB_BACKEND"] = desired
+
+
+def _restore_runtime():
+    global _PREVIOUS_BACKEND
+
+    _reset_core()
+    if _PREVIOUS_BACKEND is _UNSET:
+        os.environ.pop("FQDB_BACKEND", None)
+    else:
+        os.environ["FQDB_BACKEND"] = _PREVIOUS_BACKEND
+    _PREVIOUS_BACKEND = _UNSET
 
 
 def open_backend(name, root):
     _select_runtime(name)
     if name == "java-http":
-        return JavaHttpBackend(root)
-    if name == "rust-http":
+        backend = JavaHttpBackend(root)
+    elif name == "rust-http":
         backend = JavaHttpBackend(root)
         backend.name = "rust-http"
-        return backend
-    if name == "java-stdin":
-        return JavaStdinBackend(root)
-    raise NotImplementedError(f"{name} is reserved for a later backend")
+    elif name == "java-stdin":
+        backend = JavaStdinBackend(root)
+    elif name == "rust-stdin":
+        backend = JavaStdinBackend(root)
+        backend.name = "rust-stdin"
+    else:
+        raise NotImplementedError(f"{name} is reserved for a later backend")
+    backend._restore_runtime = True
+    return backend

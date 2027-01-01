@@ -1,0 +1,25 @@
+[package]
+name = "fqdb-catalog"
+description = "FreeQuantDB M3 catalog v6 validation, mirror sync, scan, and local adoption"
+edition.workspace = true
+license.workspace = true
+version.workspace = true
+publish.workspace = true
+
+[dependencies]
+base64.workspace = true
+chrono.workspace = true
+chrono-tz = "0.9"
+fqdb-store.workspace = true
+parquet.workspace = true
+rusqlite.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+sha2.workspace = true
+thiserror.workspace = true
+ureq.workspace = true
+url = "2"
+zip.workspace = true
+
+[dev-dependencies]
+tempfile = "=3.20.0"

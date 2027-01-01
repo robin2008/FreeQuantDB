@@ -55,6 +55,7 @@ struct Shared {
     published: Mutex<Option<Vec<u8>>>,
     guard: Mutex<WorkerRoot>,
     shutdown: watch::Sender<bool>,
+    adopt_stop: AtomicBool,
 }
 
 pub fn run_service(config: GatewayConfig) -> Result<(), String> {
@@ -102,8 +103,13 @@ async fn run_service_async(config: GatewayConfig) -> Result<(), String> {
         published: Mutex::new(None),
         guard: Mutex::new(WorkerRoot::new(&root).map_err(|e| e.to_string())?),
         shutdown,
+        adopt_stop: AtomicBool::new(false),
     });
     publish(&shared, &token)?;
+    let adopt_shared = Arc::clone(&shared);
+    let adoption = tokio::task::spawn_blocking(move || {
+        let _ = fqdb_catalog::adopt_root_until(&adopt_shared.root, &adopt_shared.adopt_stop);
+    });
 
     let app = Router::new()
         .fallback(any(dispatch))
@@ -146,6 +152,8 @@ async fn run_service_async(config: GatewayConfig) -> Result<(), String> {
     let drain = async { while connections.join_next().await.is_some() {} };
     let _ = tokio::time::timeout(SHUTDOWN_DRAIN, drain).await;
     connections.abort_all();
+    shared.adopt_stop.store(true, Ordering::SeqCst);
+    let _ = tokio::time::timeout(Duration::from_secs(5), adoption).await;
     withdraw(&shared);
     match fatal {
         Some(error) => Err(format!("Public gateway listener failed: {error}")),
@@ -352,7 +360,7 @@ async fn dispatch(State(shared): State<Arc<Shared>>, request: Request<Body>) -> 
                 return json_response(422, json!({"detail": "Expected a JSON object"}), true);
             }
         };
-        return handle_post(shared, &path, payload, owner);
+        return handle_post(shared, &path, payload, owner).await;
     }
     json_response(404, json!({"detail": "Not Found"}), true)
 }
@@ -420,7 +428,17 @@ async fn handle_get(
     json_response(404, json!({"detail": "Not Found"}), true)
 }
 
-fn handle_post(shared: Arc<Shared>, path: &str, body: Value, owner: bool) -> Response {
+async fn catalog_action(
+    action: impl FnOnce() -> Result<Value, fqdb_catalog::CatalogError> + Send + 'static,
+) -> Response {
+    match tokio::task::spawn_blocking(action).await {
+        Ok(Ok(value)) => json_response(200, value, true),
+        Ok(Err(error)) => json_response(400, json!({"error": error.to_string()}), true),
+        Err(error) => json_response(500, json!({"error": error.to_string()}), true),
+    }
+}
+
+async fn handle_post(shared: Arc<Shared>, path: &str, body: Value, owner: bool) -> Response {
     if let Some(name) = path.strip_prefix("/api/action/") {
         return match name {
             "gateway_open" => {
@@ -509,6 +527,74 @@ fn handle_post(shared: Arc<Shared>, path: &str, body: Value, owner: bool) -> Res
                 Ok(settings) => json_response(200, json!({"settings": settings}), true),
                 Err(error) => json_response(400, json!({"error": error}), true),
             },
+            "catalog_source_save" => {
+                let root = shared.root.clone();
+                catalog_action(move || fqdb_catalog::save_source(&root, &body)).await
+            }
+            "catalog_source_test" => {
+                let root = shared.root.clone();
+                catalog_action(move || {
+                    let source = body.get("source").and_then(Value::as_str).unwrap_or("");
+                    let base = fqdb_catalog::handle("catalog.location", &json!({"source": source}))
+                        .unwrap_or_else(|| {
+                            Err(fqdb_catalog::CatalogError::new("Invalid catalog source"))
+                        })?;
+                    fqdb_catalog::handle(
+                        "catalog.test_mirror",
+                        &json!({"root": root, "base": base, "source": source}),
+                    )
+                    .unwrap()
+                    .map(|value| value.get("value").cloned().unwrap_or(value))
+                })
+                .await
+            }
+            "catalog_refresh" | "source" => {
+                let root = shared.root.clone();
+                catalog_action(move || {
+                    let result = fqdb_catalog::handle(
+                        "catalog.refresh",
+                        &json!({
+                            "root": root,
+                            "source": body.get("source"),
+                            "default_source": std::env::var("FQDB_DEFAULT_CATALOG_SOURCE").unwrap_or_default(),
+                        }),
+                    )
+                    .unwrap()?;
+                    Ok(result.get("value").cloned().unwrap_or(result))
+                })
+                .await
+            }
+            "catalog_import" => {
+                let root = shared.root.clone();
+                catalog_action(move || {
+                    let result = fqdb_catalog::handle(
+                        "catalog.import_files",
+                        &json!({
+                            "root": root,
+                            "source": body.get("source"),
+                            "relative": body.get("relative"),
+                            "primary": "",
+                        }),
+                    )
+                    .unwrap()?;
+                    Ok(result.get("value").cloned().unwrap_or(result))
+                })
+                .await
+            }
+            "catalog_scan" => {
+                let root = shared.root.clone();
+                let deep = body.get("deep").cloned().unwrap_or(json!(false));
+                catalog_action(move || {
+                    let result = fqdb_catalog::handle(
+                        "catalog.scan_files",
+                        &json!({"root": root, "readonly": false, "deep": deep}),
+                    )
+                    .unwrap()?;
+                    fqdb_catalog::adopt_root(&root)?;
+                    Ok(result.get("value").cloned().unwrap_or(result))
+                })
+                .await
+            }
             other => {
                 let capability = capability_for_action(other);
                 json_response(
